@@ -133,9 +133,19 @@ All routes below require an admin session unless noted.
 
 | Method | Path               | Description                            |
 | ------ | ------------------ | -------------------------------------- |
-| GET    | `/admin/users`     | List platform users                    |
+| GET    | `/admin/users`     | List platform users with allocation mode, quota, space and usage |
 | POST   | `/admin/users`     | Create an admin or user                |
-| PATCH  | `/admin/users/:id` | Update role, enabled state or password |
+| PATCH  | `/admin/users/:id` | Update role, enabled state, password, `allocation_mode`, `instance_quota` or `space_max_instances` |
+| GET    | `/admin/spaces`    | List personal spaces with usage and pending requests |
+| PATCH  | `/admin/spaces/:id` | Update space name, `max_instances` or status |
+| GET    | `/admin/space-expansion-requests?status=` | List expansion requests |
+| POST   | `/admin/space-expansion-requests/:id/approve` | Approve and add the requested or supplied allowance |
+| POST   | `/admin/space-expansion-requests/:id/reject` | Reject with an optional note |
+| GET    | `/idle-reminders/config` | Read suspected-idle reminder settings |
+| PUT    | `/idle-reminders/config` | Update enabled flag, `idle_days` and `repeat_days` |
+| POST   | `/idle-reminders/scan` | Run an immediate scan (also runs periodically in the worker) |
+
+`per_space -> per_app` is intentionally blocked without `force_per_app: true`; follow the manual runbook in [deployment.md](deployment.md).
 
 ### Internal worker and scheduler
 
@@ -155,10 +165,15 @@ Portal endpoints are available both under `/portal/*` for session cookies and
 
 | Method   | Path                                 | Description                                     |
 | -------- | ------------------------------------ | ----------------------------------------------- |
-| GET      | `/v1/portal/overview`                | Regions and pools available to the current user |
+| GET      | `/v1/portal/overview`                | Regions, pools, allocation mode, quota, space, applications and owned instances |
+| GET      | `/v1/portal/space`                   | Personal space, quota, applications and pending expansion (requires `per_space`) |
+| POST     | `/v1/portal/space/expansion-requests` | Submit a space expansion request               |
 | GET      | `/v1/portal/instances`               | Instances owned by the current user             |
-| POST     | `/v1/portal/instances/apply`         | Apply for an instance asynchronously            |
+| POST     | `/v1/portal/instances/apply`         | Apply for an instance asynchronously; optional `app_description` |
 | GET      | `/v1/portal/instances/:id`           | Owned instance detail                           |
+| PATCH    | `/v1/portal/applications/:id`        | Update application description; requires `instances:apply` |
+| POST     | `/v1/portal/applications/:id/mark-active` | Mark an application as active and reset the idle clock |
+| GET      | `/v1/portal/instances/:id/deploy-context` | Endpoint and keys for agent deployment; PAT only, requires `credentials:read` |
 | POST     | `/v1/portal/instances/:id/release`   | Return an owned instance                        |
 | GET      | `/v1/portal/instances/:id/network`   | Read own Supabase IP allowlist (requires `network:read`) |
 | PATCH    | `/v1/portal/instances/:id/network`   | Update own Supabase IP allowlist (requires `network:write`) |
@@ -169,6 +184,16 @@ Portal endpoints are available both under `/portal/*` for session cookies and
 | GET      | `/v1/portal/tasks/:id`               | Task status                                     |
 | GET/POST | `/v1/portal/tokens`                  | List or create PATs                             |
 | DELETE   | `/v1/portal/tokens/:id`              | Revoke a PAT                                    |
+
+## Allocation modes, applications and idle reminders
+
+- `platform_users.allocation_mode` is either `per_app` or `per_space`. A user uses one mode at a time.
+- In `per_app`, `instance_quota` is optional; `0` means unlimited. Quota counts non-deleted instances owned by the user.
+- In `per_space`, allowance is `spaces.max_instances`, counted from `pool_instances.space_id`. Applying for the same app reuses its reserved cold instance without consuming another slot.
+- Applications are stored in `applications` (name, description, owner, space, activity timestamps). `bound_app_id` on the instance links to it; application names are immutable, descriptions are editable and capped at 300 characters.
+- `application_profiles` is an EAV extension table reserved for future fields; v0.1.5 does not expose arbitrary profile editing.
+- Suspected-idle scanning only considers `InUse` instances and portal activity. Candidates produce `idle_reminder_outbox` rows delivered by `pool-notifier` to DingTalk; no automatic stop or reclaim happens. Users can reset the clock with `mark-active`.
+- `deploy-context` is restricted to PATs (browser cookies are rejected) and returns `supabase_url`, `anon_key` and `service_key`. Every call is audited. Pair it with the `skills/pool-supabase-deploy` skill and `rds-supabase-builder`.
 
 ## Supabase network allowlist
 

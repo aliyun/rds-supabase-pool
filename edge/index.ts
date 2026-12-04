@@ -166,6 +166,8 @@ function publicUser(row: any) {
     display_name: row.display_name || row.username,
     role: row.role,
     enabled: row.enabled,
+    allocation_mode: row.allocation_mode || "per_app",
+    instance_quota: Number(row.instance_quota || 0),
     created_at: row.created_at,
     last_login_at: row.last_login_at,
   };
@@ -199,7 +201,7 @@ async function authenticate(req: Request): Promise<{ user: any; scopes: string[]
     const hash = await sha256(token);
     const rows = await sql`
       select t.id, t.user_id, t.scopes, t.expires_at, t.revoked_at,
-             u.id, u.username, u.display_name, u.role, u.enabled, u.token_version, u.created_at, u.last_login_at
+             u.id, u.username, u.display_name, u.role, u.enabled, u.allocation_mode, u.instance_quota, u.token_version, u.created_at, u.last_login_at
       from platform_tokens t
       join platform_users u on u.id = t.user_id
       where t.prefix = ${prefix} and t.token_hash = ${hash}
@@ -346,15 +348,31 @@ async function portalRegions() {
 }
 
 async function portalInstances(userId: string) {
-  const rows = await sql`select * from pool_instances where owner_user_id = ${userId} and is_deleted = false order by created_at desc`;
+  const rows = await sql`
+    select i.*, a.id as application_id, a.name as application_name, a.description as application_description,
+           a.space_id as application_space_id, s.name as space_name,
+           greatest(a.last_instance_activity_at, a.last_portal_activity_at, a.created_at) as last_activity_at,
+           (extract(epoch from (now() - greatest(a.last_instance_activity_at, a.last_portal_activity_at, a.created_at))) / 86400)::float8 as idle_days
+    from pool_instances i
+    left join applications a on a.id = i.bound_app_id
+    left join spaces s on s.id = coalesce(a.space_id, i.space_id)
+    where i.owner_user_id = ${userId} and i.is_deleted = false
+    order by i.created_at desc
+  `;
   const regions = await sql`select region_id, name from regions`;
   const pools = await sql`select id, name from pools`;
   return rows.map((row: any) => {
     const detail = parseObject(row.detail);
     return {
       id: row.id,
-      app_name: detail.bound_app_name || row.app_name,
+      app_name: row.application_name || detail.bound_app_name || row.app_name,
       resource_name: row.app_name,
+      app_description: row.application_description || "",
+      application_id: row.application_id || row.bound_app_id || null,
+      last_activity_at: row.last_activity_at || null,
+      idle_days: row.idle_days === null || row.idle_days === undefined ? null : Number(row.idle_days),
+      space_id: row.application_space_id || row.space_id || null,
+      space_name: row.space_name || null,
       status: row.status,
       mode: row.mode,
       region_id: row.region_id,
@@ -376,6 +394,185 @@ async function portalInstances(userId: string) {
     };
   });
 }
+
+function normalizeAppDescription(value: unknown): { value: string; error?: string } {
+  const text = String(value ?? "").trim();
+  if (text.length > 300) return { value: text, error: "应用描述不能超过 300 个字符" };
+  return { value: text };
+}
+
+async function quotaSnapshot(user: any) {
+  if (user.allocation_mode === "per_space") {
+    const spaces = await sql`
+      select id, owner_user_id, name, max_instances, status, created_at, updated_at
+      from spaces
+      where owner_user_id = ${user.id} and deleted_at is null
+      order by created_at asc limit 1
+    `;
+    const space = spaces[0];
+    if (!space) {
+      return {
+        allocation_mode: "per_space",
+        space: null,
+        quota: { limit: 0, used: 0, remaining: 0, unlimited: false, exhausted: true },
+      };
+    }
+    const usedRows = await sql`select count(*)::int as total from pool_instances where space_id = ${space.id} and is_deleted = false`;
+    const limit = Math.max(0, Number(space.max_instances || 0));
+    const used = Number(usedRows[0]?.total || 0);
+    return {
+      allocation_mode: "per_space",
+      space: {
+        id: space.id,
+        name: space.name,
+        max_instances: limit,
+        status: space.status,
+        created_at: space.created_at,
+        updated_at: space.updated_at,
+      },
+      quota: { limit, used, remaining: Math.max(0, limit - used), unlimited: false, exhausted: used >= limit },
+    };
+  }
+  const usedRows = await sql`select count(*)::int as total from pool_instances where owner_user_id = ${user.id} and is_deleted = false`;
+  const used = Number(usedRows[0]?.total || 0);
+  const limit = Math.max(0, Number(user.instance_quota || 0));
+  return {
+    allocation_mode: "per_app",
+    space: null,
+    quota: {
+      limit,
+      used,
+      remaining: limit > 0 ? Math.max(0, limit - used) : null,
+      unlimited: limit === 0,
+      exhausted: limit > 0 && used >= limit,
+    },
+  };
+}
+
+async function touchApplicationForInstance(instanceId: string, userId: string) {
+  await sql`
+    update applications a
+    set last_portal_activity_at = now(), updated_at = now()
+    from pool_instances i
+    where i.id = ${instanceId}
+      and i.owner_user_id = ${userId}
+      and a.id = i.bound_app_id
+      and a.deleted_at is null
+  `;
+}
+
+async function applicationsForUser(userId: string) {
+  return await sql`
+    select a.*, s.name as space_name, i.id as instance_id, i.status as instance_status,
+           i.region_id, i.mode, i.supabase_instance_id,
+           greatest(a.last_instance_activity_at, a.last_portal_activity_at, a.created_at) as last_activity_at,
+           (extract(epoch from (now() - greatest(a.last_instance_activity_at, a.last_portal_activity_at, a.created_at))) / 86400)::float8 as idle_days
+    from applications a
+    left join spaces s on s.id = a.space_id
+    left join lateral (
+      select id, status, region_id, mode, supabase_instance_id
+      from pool_instances
+      where bound_app_id = a.id and is_deleted = false
+      order by created_at desc limit 1
+    ) i on true
+    where a.owner_user_id = ${userId} and a.deleted_at is null
+    order by a.created_at desc
+  `;
+}
+
+const IDLE_REMINDER_DEFAULTS = { enabled: true, idle_days: 14, repeat_days: 7 };
+
+function normalizeIdleConfig(raw: any) {
+  const merged = { ...IDLE_REMINDER_DEFAULTS, ...(raw || {}) };
+  return {
+    enabled: merged.enabled !== false,
+    idle_days: Math.max(1, Math.min(180, Math.floor(Number(merged.idle_days) || IDLE_REMINDER_DEFAULTS.idle_days))),
+    repeat_days: Math.max(1, Math.min(90, Math.floor(Number(merged.repeat_days) || IDLE_REMINDER_DEFAULTS.repeat_days))),
+  };
+}
+
+async function idleReminderConfig() {
+  return normalizeIdleConfig(await configGet("idle_reminder"));
+}
+
+let lastIdleScanAt = 0;
+
+async function scanIdleApplications(force = false) {
+  const config = await idleReminderConfig();
+  if (!config.enabled && !force) return { disabled: true, scanned: 0, queued: 0, config };
+  const candidates = await sql`
+    select a.id as application_id, a.owner_user_id, a.name as app_name,
+           i.id as instance_id, i.region_id, i.status as instance_status,
+           u.username, u.display_name,
+           greatest(a.last_instance_activity_at, a.last_portal_activity_at, a.created_at) as last_activity_at
+    from applications a
+    join pool_instances i on i.bound_app_id = a.id and i.is_deleted = false and i.status = 'InUse'
+    left join platform_users u on u.id = a.owner_user_id
+    where a.deleted_at is null
+      and greatest(a.last_instance_activity_at, a.last_portal_activity_at, a.created_at)
+            < now() - make_interval(days => ${config.idle_days})
+      and (a.last_idle_reminder_at is null
+           or a.last_idle_reminder_at < now() - make_interval(days => ${config.repeat_days}))
+    order by last_activity_at asc
+    limit 50
+  `;
+  if (!candidates.length) return { disabled: false, scanned: 0, queued: 0, config };
+  await ensureMonitorSchema();
+  const db = await adminDb();
+  let queued = 0;
+  try {
+    for (const row of candidates) {
+      const idleDays = Math.floor((Date.now() - new Date(row.last_activity_at).getTime()) / 86400_000);
+      const owner = String(row.display_name || row.username || row.owner_user_id || "").slice(0, 64);
+      const message = [
+        `应用「${row.app_name}」已约 ${Math.max(1, idleDays)} 天没有门户操作，疑似闲置。`,
+        `实例：${String(row.instance_id).slice(0, 12)}…（${row.region_id}，使用中）`,
+        `所有者：${owner}`,
+        "如仍在使用，请登录资源门户点击「标记为使用中」；如已不再使用，请及时归还实例。",
+      ].join("\n");
+      const claimed = await sql`
+        update applications
+        set last_idle_reminder_at = now(), updated_at = now()
+        where id = ${row.application_id}
+          and (last_idle_reminder_at is null
+               or last_idle_reminder_at < now() - make_interval(days => ${config.repeat_days}))
+        returning id
+      `;
+      if (!claimed[0]) continue;
+      try {
+        await db`
+          insert into public.idle_reminder_outbox
+            (id, application_id, owner_user_id, instance_id, region_id, last_activity_at, message, created_at)
+          values (${randomId()}, ${row.application_id}, ${row.owner_user_id}, ${row.instance_id}, ${row.region_id},
+                  ${row.last_activity_at}, ${message}, now())
+        `;
+        queued += 1;
+      } catch (err) {
+        console.error(`idle reminder enqueue failed: ${String(err)}`);
+        await sql`update applications set last_idle_reminder_at = null where id = ${row.application_id}`;
+      }
+    }
+  } finally {
+    await db.end({ timeout: 3 });
+  }
+  if (queued) {
+    await writeAuditEvent(null, "idle_reminder_scan", `生成 ${queued} 条疑似闲置提醒`, {
+      idle_days: config.idle_days, repeat_days: config.repeat_days,
+    });
+  }
+  return { disabled: false, scanned: candidates.length, queued, config };
+}
+
+async function maybeIdleReminderScan() {
+  if (lastIdleScanAt && Date.now() - lastIdleScanAt < 30 * 60_000) return;
+  lastIdleScanAt = Date.now();
+  try {
+    await scanIdleApplications(false);
+  } catch (err) {
+    console.error(`idle reminder scan failed: ${String(err)}`);
+  }
+}
+
 
 function taskPayload(row: any) {
   return {
@@ -1639,6 +1836,20 @@ async function ensureMonitorSchema() {
       value text not null,
       updated_at timestamptz not null default now()
     )`;
+    await db`create table if not exists public.idle_reminder_outbox (
+      id varchar(40) primary key,
+      application_id varchar(40) not null,
+      owner_user_id varchar(40),
+      instance_id varchar(40),
+      region_id varchar(40),
+      last_activity_at timestamptz,
+      message text not null default '',
+      created_at timestamptz not null default now(),
+      sent_at timestamptz,
+      attempts integer not null default 0,
+      last_error text
+    )`;
+    await db`create index if not exists ix_idle_reminder_outbox_pending on public.idle_reminder_outbox (sent_at, created_at)`;
     await db`
       insert into public.function_heartbeat (component, last_seen_at)
       values ('pool-api', now()), ('pool-worker', now())
@@ -1762,6 +1973,7 @@ const BASE_SCHEMA_STATEMENTS = [
       bound_app_id varchar(160),
       bound_user varchar(160),
       owner_user_id varchar(40),
+      space_id varchar(40),
       region_id varchar(40) not null default 'cn-beijing',
       vpc_id varchar(80),
       vswitch_id varchar(80),
@@ -1819,6 +2031,8 @@ const BASE_SCHEMA_STATEMENTS = [
       password_hash varchar(255) not null,
       role varchar(16) not null default 'user',
       enabled boolean not null default true,
+      allocation_mode varchar(16) not null default 'per_app',
+      instance_quota integer not null default 0,
       token_version integer not null default 0,
       created_at timestamptz not null default now(),
       updated_at timestamptz not null default now(),
@@ -1865,6 +2079,53 @@ const BASE_SCHEMA_STATEMENTS = [
       value json not null default '{}'::json,
       updated_at timestamptz not null default now()
     )`,
+    `create table if not exists spaces (
+      id varchar(40) primary key,
+      owner_user_id varchar(40) not null,
+      name varchar(160) not null default '默认空间',
+      max_instances integer not null default 0,
+      status varchar(24) not null default 'active',
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      deleted_at timestamptz
+    )`,
+    `create index if not exists ix_spaces_owner_user_id on spaces (owner_user_id)`,
+    `create table if not exists applications (
+      id varchar(40) primary key,
+      owner_user_id varchar(40),
+      space_id varchar(40),
+      name varchar(160) not null,
+      description varchar(300) not null default '',
+      last_portal_activity_at timestamptz,
+      last_instance_activity_at timestamptz,
+      last_idle_reminder_at timestamptz,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      deleted_at timestamptz
+    )`,
+    `create index if not exists ix_applications_owner_user_id on applications (owner_user_id)`,
+    `create index if not exists ix_applications_space_id on applications (space_id)`,
+    `create table if not exists application_profiles (
+      application_id varchar(40) not null,
+      field_key varchar(64) not null,
+      field_value text not null default '',
+      value_type varchar(16) not null default 'string',
+      updated_at timestamptz not null default now(),
+      primary key (application_id, field_key)
+    )`,
+    `create index if not exists ix_application_profiles_lookup on application_profiles (field_key, field_value)`,
+    `create table if not exists space_expansion_requests (
+      id varchar(40) primary key,
+      space_id varchar(40) not null,
+      requested_instances integer not null,
+      message text not null default '',
+      status varchar(24) not null default 'pending',
+      created_at timestamptz not null default now(),
+      resolved_at timestamptz,
+      resolved_by varchar(160),
+      resolve_note text
+    )`,
+    `create index if not exists ix_space_expansion_requests_space on space_expansion_requests (space_id, status)`,
     `create table if not exists instance_credentials (
       instance_id varchar(40) primary key,
       studio_username varchar(80) not null default 'supabase',
@@ -1877,12 +2138,12 @@ const BASE_SCHEMA_STATEMENTS = [
 ];
 
 let baseSchemaReady = false;
-const BASE_TABLE_NAMES = ["pool_instances", "tasks", "platform_users", "platform_tokens", "shared_pgs", "regions", "pools", "audit_events", "api_call_logs", "platform_config"];
+const BASE_TABLE_NAMES = ["pool_instances", "tasks", "platform_users", "platform_tokens", "shared_pgs", "regions", "pools", "audit_events", "api_call_logs", "platform_config", "spaces", "applications", "application_profiles", "space_expansion_requests"];
 
 const TIMESTAMP_TABLES = new Set([
   "regions", "pools", "shared_pgs", "pool_instances", "tasks", "platform_users",
   "platform_tokens", "audit_events", "api_call_logs", "platform_config",
-  "instance_credentials", "setup_jobs", "pool_control_config",
+  "instance_credentials", "setup_jobs", "pool_control_config", "spaces", "applications", "application_profiles", "space_expansion_requests",
 ]);
 
 async function ensureTimestamptzColumns(db: any, tables: string[] = [...TIMESTAMP_TABLES]) {
@@ -1933,6 +2194,96 @@ async function ensureInstanceCredentialsTable() {
   )`;
 }
 
+let applicationSchemaReady = false;
+
+async function ensureApplicationSchema() {
+  if (applicationSchemaReady) return;
+  await sql`alter table platform_users add column if not exists allocation_mode varchar(16) not null default 'per_app'`;
+  await sql`alter table platform_users add column if not exists instance_quota integer not null default 0`;
+  await sql`alter table pool_instances add column if not exists space_id varchar(40)`;
+  await sql`create index if not exists ix_pool_instances_space_id on pool_instances (space_id)`;
+  await sql`alter table applications add column if not exists space_id varchar(40)`;
+  await sql`alter table applications add column if not exists description varchar(300) not null default ''`;
+  await sql`alter table applications add column if not exists last_portal_activity_at timestamptz`;
+  await sql`alter table applications add column if not exists last_instance_activity_at timestamptz`;
+  await sql`alter table applications add column if not exists last_idle_reminder_at timestamptz`;
+  await sql`alter table applications add column if not exists deleted_at timestamptz`;
+
+  await sql.begin(async (tx: any) => {
+    await tx`select pg_advisory_xact_lock(hashtextextended('application_schema_migration', 0))`;
+    const rows = await tx`
+      select i.id, i.owner_user_id, i.bound_app_id, i.detail, i.created_at
+      from pool_instances i
+      where i.is_deleted = false
+        and coalesce(i.detail->>'bound_app_name', '') <> ''
+        and (
+          i.bound_app_id is null
+          or not exists (select 1 from applications a where a.id = i.bound_app_id)
+        )
+      order by i.created_at asc
+    `;
+    const groups = new Map<string, any>();
+    for (const row of rows) {
+      const detail = parseObject(row.detail);
+      const name = String(detail.bound_app_name || "").trim().slice(0, 160);
+      if (!name) continue;
+      const owner = row.owner_user_id || null;
+      const key = `${owner || "__unowned__"}:${name.toLowerCase()}`;
+      if (!groups.has(key)) groups.set(key, { owner, name, appId: row.bound_app_id || null, createdAt: row.created_at });
+    }
+    for (const item of groups.values()) {
+      const existing = await tx`
+        select id from applications
+        where owner_user_id is not distinct from ${item.owner}
+          and lower(name) = lower(${item.name})
+          and deleted_at is null
+        limit 1
+      `;
+      let appId = existing[0]?.id || item.appId || randomId("app-");
+      if (!existing[0]) {
+        await tx`
+          insert into applications
+            (id, owner_user_id, name, description, last_portal_activity_at, created_at, updated_at)
+          values (${appId}, ${item.owner}, ${item.name}, '', now(), ${item.createdAt || new Date().toISOString()}, now())
+          on conflict (id) do nothing
+        `;
+        const created = await tx`
+          select id from applications
+          where owner_user_id is not distinct from ${item.owner}
+            and lower(name) = lower(${item.name})
+            and deleted_at is null
+          limit 1
+        `;
+        appId = created[0]?.id || appId;
+      }
+      await tx`
+        update pool_instances
+        set bound_app_id = ${appId}, updated_at = now()
+        where is_deleted = false
+          and owner_user_id is not distinct from ${item.owner}
+          and left(lower(detail->>'bound_app_name'), 160) = lower(${item.name})
+      `;
+    }
+
+    await tx`create unique index if not exists uq_applications_owner_name on applications (owner_user_id, lower(name)) where deleted_at is null`;
+    await tx`create index if not exists ix_applications_owner_user_id on applications (owner_user_id)`;
+    await tx`create index if not exists ix_applications_space_id on applications (space_id)`;
+    await tx`create index if not exists ix_application_profiles_lookup on application_profiles (field_key, field_value)`;
+    await tx`
+      delete from space_expansion_requests
+      where status = 'pending'
+        and id not in (
+          select distinct on (space_id) id
+          from space_expansion_requests
+          where status = 'pending'
+          order by space_id, created_at desc
+        )
+    `;
+    await tx`create unique index if not exists uq_space_expansion_pending on space_expansion_requests (space_id) where status = 'pending'`;
+  });
+  applicationSchemaReady = true;
+}
+
 async function ensureBaseSchema() {
   if (baseSchemaReady) return;
   const existing = await sql`
@@ -1946,7 +2297,11 @@ async function ensureBaseSchema() {
       to_regclass('public.pools') as pools,
       to_regclass('public.audit_events') as audit_events,
       to_regclass('public.api_call_logs') as api_call_logs,
-      to_regclass('public.platform_config') as platform_config
+      to_regclass('public.platform_config') as platform_config,
+      to_regclass('public.spaces') as spaces,
+      to_regclass('public.applications') as applications,
+      to_regclass('public.application_profiles') as application_profiles,
+      to_regclass('public.space_expansion_requests') as space_expansion_requests
   `;
   const present = existing[0] || {};
   if (BASE_TABLE_NAMES.every((name) => !!present[name])) {
@@ -1954,6 +2309,7 @@ async function ensureBaseSchema() {
     await ensurePgTagColumns();
     await ensureInstanceCredentialsTable();
     await ensureTimestamptzColumns(sql);
+    await ensureApplicationSchema();
     baseSchemaReady = true;
     return;
   }
@@ -1964,6 +2320,7 @@ async function ensureBaseSchema() {
   await ensurePgTagColumns();
   await ensureInstanceCredentialsTable();
   await ensureTimestamptzColumns(sql);
+  await ensureApplicationSchema();
   baseSchemaReady = true;
 }
 
@@ -3978,6 +4335,13 @@ async function withPoolLock<T>(poolId: string, fn: (db: any) => Promise<T>): Pro
   });
 }
 
+async function withUserLock<T>(userId: string, fn: (db: any) => Promise<T>): Promise<T> {
+  return await sql.begin(async (tx: any) => {
+    await tx`select pg_advisory_xact_lock(hashtextextended(${`user:${userId}`}, 0))`;
+    return await fn(tx);
+  });
+}
+
 async function withAppLock<T>(userId: string, appName: string, fn: (db: any) => Promise<T>): Promise<T> {
   return await sql.begin(async (tx: any) => {
     await tx`select pg_advisory_xact_lock(hashtextextended(${`app:${userId}:${appName}`}, 0))`;
@@ -4419,6 +4783,7 @@ async function workerTick() {
   const task: any = rows[0];
   if (!task) {
     await maybeAutoRefill();
+    await maybeIdleReminderScan();
     return { processed: 0 };
   }
   if (task.kind === "shared_pg_create") {
@@ -4684,12 +5049,127 @@ async function handler(req: Request): Promise<Response> {
     if ((path === "/api/v1/portal/overview" || path === "/api/portal/overview") && method === "GET") {
       const ctx = await authenticate(req);
       if (!hasScope(ctx, "instances:read")) return error("API Token 缺少 instances:read 权限", 403);
+      const quota = await quotaSnapshot(ctx!.user);
+      const instances = await portalInstances(ctx!.user.id);
+      const apps = await applicationsForUser(ctx!.user.id);
+      const idlePolicy = await idleReminderConfig();
       return json({
         user: ctx!.user,
+        allocation_mode: quota.allocation_mode,
+        quota: quota.quota,
+        space: quota.space,
+        idle_policy: { idle_days: idlePolicy.idle_days },
+        applications: apps,
         regions: await portalRegions(),
+        instances,
+        active_count: instances.filter((item: any) => item.status === "InUse").length,
+        fetched_at: new Date().toISOString(),
+      });
+    }
+
+    if ((path === "/api/v1/portal/space" || path === "/api/portal/space") && method === "GET") {
+      const ctx = await authenticate(req);
+      if (!hasScope(ctx, "instances:read")) return error("API Token 缺少 instances:read 权限", 403);
+      const quota = await quotaSnapshot(ctx!.user);
+      if (quota.allocation_mode !== "per_space") return error("当前账号未启用个人空间", 400);
+      if (!quota.space) return error("个人空间未配置，请联系管理员", 409);
+      const pendingRows = await sql`
+        select * from space_expansion_requests
+        where space_id = ${quota.space.id} and status = 'pending'
+        order by created_at desc limit 1
+      `;
+      const idlePolicy = await idleReminderConfig();
+      return json({
+        user: ctx!.user,
+        allocation_mode: quota.allocation_mode,
+        space: quota.space,
+        quota: quota.quota,
+        idle_policy: { idle_days: idlePolicy.idle_days },
+        pending_expansion: pendingRows[0] || null,
+        applications: await applicationsForUser(ctx!.user.id),
         instances: await portalInstances(ctx!.user.id),
         fetched_at: new Date().toISOString(),
       });
+    }
+
+    if ((path === "/api/v1/portal/space/expansion-requests" || path === "/api/portal/space/expansion-requests") && method === "POST") {
+      const ctx = await authenticate(req);
+      if (!hasScope(ctx, "instances:apply")) return error("API Token 缺少 instances:apply 权限", 403);
+      const quota = await quotaSnapshot(ctx!.user);
+      if (quota.allocation_mode !== "per_space" || !quota.space) return error("当前账号未启用个人空间", 400);
+      const body = await req.json();
+      const requested = Math.max(1, Math.min(100, Math.floor(Number(body.requested_instances || 1))));
+      const message = String(body.message || "").trim().slice(0, 500);
+      const result: any = await withUserLock(ctx!.user.id, async (tx: any) => {
+        const spaces = await tx`select id from spaces where id = ${quota.space.id} and deleted_at is null for update`;
+        if (!spaces[0]) return error("个人空间未配置，请联系管理员", 409);
+        const pending = await tx`
+          select id from space_expansion_requests
+          where space_id = ${quota.space.id} and status = 'pending' limit 1
+        `;
+        if (pending[0]) return error("已有待处理的扩容申请", 409);
+        const id = randomId();
+        await tx`
+          insert into space_expansion_requests (id, space_id, requested_instances, message, status, created_at)
+          values (${id}, ${quota.space.id}, ${requested}, ${message}, 'pending', now())
+        `;
+        return { id };
+      });
+      if (result instanceof Response) return result;
+      await writeAuditEvent(null, "space_expansion_request", "提交空间扩容申请", {
+        space_id: quota.space.id, requested_instances: requested, user: ctx!.user.username,
+      });
+      return json({ id: result.id, space_id: quota.space.id, requested_instances: requested, status: "pending" });
+    }
+
+    if (/^\/api\/(v1\/)?portal\/applications\/[^/]+$/.test(path) && method === "PATCH") {
+      const ctx = await authenticate(req);
+      if (!hasScope(ctx, "instances:apply")) return error("API Token 缺少 instances:apply 权限", 403);
+      const id = path.split("/").pop();
+      const body = await req.json();
+      const parsed = normalizeAppDescription(body.description);
+      if (parsed.error) return error(parsed.error);
+      const rows = await sql`
+        select a.*, i.id as instance_id
+        from applications a
+        left join pool_instances i on i.bound_app_id = a.id and i.is_deleted = false
+        where a.id = ${id} and a.owner_user_id = ${ctx!.user.id} and a.deleted_at is null
+        limit 1
+      `;
+      if (!rows[0]) return error("应用不存在或不属于当前用户", 404);
+      await sql`
+        update applications
+        set description = ${parsed.value}, last_portal_activity_at = now(), updated_at = now()
+        where id = ${id}
+      `;
+      await writeAuditEvent(rows[0].instance_id || null, "application_update", "更新应用描述", {
+        application_id: id, description: parsed.value, user: ctx!.user.username,
+      });
+      return json({ ...rows[0], description: parsed.value });
+    }
+
+    if (/^\/api\/(v1\/)?portal\/applications\/[^/]+\/mark-active$/.test(path) && method === "POST") {
+      const ctx = await authenticate(req);
+      if (!hasScope(ctx, "instances:apply")) return error("API Token 缺少 instances:apply 权限", 403);
+      const id = path.split("/").slice(-2)[0];
+      const rows = await sql`
+        select a.*, i.id as instance_id
+        from applications a
+        left join pool_instances i on i.bound_app_id = a.id and i.is_deleted = false
+        where a.id = ${id} and a.owner_user_id = ${ctx!.user.id} and a.deleted_at is null
+        limit 1
+      `;
+      if (!rows[0]) return error("应用不存在或不属于当前用户", 404);
+      await sql`
+        update applications
+        set last_portal_activity_at = now(), last_instance_activity_at = now(),
+            last_idle_reminder_at = null, updated_at = now()
+        where id = ${id}
+      `;
+      await writeAuditEvent(rows[0].instance_id || null, "application_mark_active", "用户标记应用为使用中", {
+        application_id: id, user: ctx!.user.username,
+      });
+      return json({ id, marked_active: true, marked_at: new Date().toISOString() });
     }
 
     if ((path === "/api/v1/portal/instances" || path === "/api/portal/instances") && method === "GET") {
@@ -4866,7 +5346,10 @@ async function handler(req: Request): Promise<Response> {
             where key = 'notifications_enabled';
 
             if coalesce(notifier_enabled, 'false') = 'true'
-              and exists (select 1 from public.alert_outbox where sent_at is null) then
+              and (
+                exists (select 1 from public.alert_outbox where sent_at is null)
+                or exists (select 1 from public.idle_reminder_outbox where sent_at is null)
+              ) then
               perform net.http_post(
                 url := p_notifier_url,
                 headers := jsonb_build_object(
@@ -5200,7 +5683,9 @@ async function handler(req: Request): Promise<Response> {
       const regionId = String(body.region_id || "");
       const mode = String(body.mode || "");
       const appName = String(body.app_name || "").trim();
-      if (!appName || !["single", "shared"].includes(mode)) return error("region_id、mode、app_name 不能为空");
+      const description = normalizeAppDescription(body.app_description);
+      if (description.error) return error(description.error);
+      if (!appName || appName.length > 160 || !["single", "shared"].includes(mode)) return error("region_id、mode、app_name 不能为空");
       const regionRows = await sql`select * from regions where region_id = ${regionId} and enabled = true and portal_enabled = true limit 1`;
       const region: any = regionRows[0];
       if (!region) return error("该地域未开放申请");
@@ -5221,23 +5706,40 @@ async function handler(req: Request): Promise<Response> {
       } catch (err) {
         return error(String(err));
       }
-      const result: any = await withAppLock(ctx!.user.id, appName, async (tx: any) => {
+      const descriptionProvided = body.app_description !== undefined;
+      const user = ctx!.user;
+      const result: any = await withUserLock(user.id, async (tx: any) => {
+        const spaceRows = user.allocation_mode === "per_space"
+          ? await tx`select * from spaces where owner_user_id = ${user.id} and deleted_at is null limit 1`
+          : [];
+        const space: any = spaceRows[0] || null;
+        if (user.allocation_mode === "per_space" && !space) {
+          return error("个人空间未配置，请联系管理员", 409);
+        }
+
         const active = await tx`
           select * from pool_instances
-          where owner_user_id = ${ctx!.user.id} and is_deleted = false
-            and detail->>'bound_app_name' = ${appName}
-            and status in ('Creating', 'Available', 'InUse')
+          where owner_user_id = ${user.id} and is_deleted = false
+            and left(lower(coalesce(detail->>'bound_app_name', '')), 160) = lower(${appName})
+            and status in ('Creating', 'Available', 'InUse', 'Releasing')
           limit 1
         `;
-        if (active[0]) return error("该应用已有运行中的实例，请先归还", 409);
+        if (active[0]) {
+          return error(
+            active[0].status === "Releasing"
+              ? "该应用正在归还，请稍后重试"
+              : "该应用已有运行中的实例，请先归还",
+            409,
+          );
+        }
 
         const health = await studioCredentialHealthMap(tx);
         const reserved = await tx`
           select * from pool_instances
           where pool_id = ${pool.id} and is_deleted = false and status = 'InCold'
             and coalesce(detail->>'reserved', 'false') = 'true'
-            and coalesce(detail->>'reserved_app_name', '') = ${appName}
-            and (owner_user_id = ${ctx!.user.id} or detail->>'reserved_user_id' = ${ctx!.user.id})
+            and left(lower(coalesce(detail->>'reserved_app_name', '')), 160) = lower(${appName})
+            and (owner_user_id = ${user.id} or detail->>'reserved_user_id' = ${user.id})
             and coalesce(detail->>'studio_rotation_pending', 'false') != 'true'
           order by created_at asc limit 5
         `;
@@ -5256,6 +5758,44 @@ async function handler(req: Request): Promise<Response> {
           instance = reserved[0] || null;
         }
         if (!instance) {
+          const otherReserved = await tx`
+            select i.id, i.region_id, i.pool_id, r.name as region_name, p.name as pool_name
+            from pool_instances i
+            left join regions r on r.region_id = i.region_id
+            left join pools p on p.id = i.pool_id
+            where i.is_deleted = false and i.status = 'InCold'
+              and coalesce(i.detail->>'reserved', 'false') = 'true'
+              and left(lower(coalesce(i.detail->>'reserved_app_name', '')), 160) = lower(${appName})
+              and (i.owner_user_id = ${user.id} or i.detail->>'reserved_user_id' = ${user.id})
+            order by i.created_at asc
+            limit 1
+          `;
+          if (otherReserved[0]) {
+            const where = `${otherReserved[0].region_name || otherReserved[0].region_id} / ${otherReserved[0].pool_name || otherReserved[0].pool_id}`;
+            return error(`该应用在 ${where} 已有保留实例，请到该地域再次使用，或联系管理员删除后再申请`, 409);
+          }
+        }
+
+        let coldCandidateCount = 0;
+        if (!instance) {
+          const usedRows = user.allocation_mode === "per_space"
+            ? await tx`select count(*)::int as total from pool_instances where space_id = ${space.id} and is_deleted = false`
+            : await tx`select count(*)::int as total from pool_instances where owner_user_id = ${user.id} and is_deleted = false`;
+          const used = Number(usedRows[0]?.total || 0);
+          const limit = user.allocation_mode === "per_space"
+            ? Math.max(0, Number(space.max_instances || 0))
+            : Math.max(0, Number(user.instance_quota || 0));
+          if (limit > 0 && used >= limit) {
+            return error(
+              user.allocation_mode === "per_space"
+                ? `空间实例额度已用完（${used}/${limit}），请申请扩容`
+                : `实例配额已用完（${used}/${limit}），请复用已有应用或联系管理员`,
+              409,
+            );
+          }
+          if (user.allocation_mode === "per_space" && limit === 0) {
+            return error("空间实例额度为 0，请联系管理员扩容", 409);
+          }
           const candidates = await tx`
             select * from pool_instances
             where pool_id = ${pool.id} and is_deleted = false and status = 'InCold'
@@ -5264,6 +5804,7 @@ async function handler(req: Request): Promise<Response> {
               and owner_user_id is null
             order by created_at asc limit 10
           `;
+          coldCandidateCount = candidates.length;
           for (const candidate of candidates) {
             if (!studioRequired || health.get(candidate.id)?.status === "ready") {
               instance = candidate;
@@ -5272,13 +5813,37 @@ async function handler(req: Request): Promise<Response> {
           }
         }
         if (!instance) {
-          return error(
-            studioRequired
-              ? "该地域冷池暂无可用的 Studio 凭据就绪实例，请联系管理员修复 Studio 凭据"
-              : "该地域冷池暂无可用实例，请联系管理员预热",
-            409,
-          );
+          if (coldCandidateCount > 0) {
+            return error("冷池实例的 Studio 凭据未就绪，请联系管理员修复 Studio 凭据", 409);
+          }
+          return error("该地域冷池暂无可申请实例，请联系管理员预热", 409);
         }
+
+        const existingAppRows = await tx`
+          select * from applications
+          where owner_user_id = ${user.id} and lower(name) = lower(${appName}) and deleted_at is null
+          limit 1
+        `;
+        const existingApp: any = existingAppRows[0] || null;
+        const appId = existingApp?.id || instance.bound_app_id || randomId("app-");
+        const nextSpaceId = user.allocation_mode === "per_space" ? space.id : null;
+        if (existingApp) {
+          await tx`
+            update applications
+            set space_id = ${nextSpaceId},
+                description = ${descriptionProvided ? description.value : existingApp.description || ""},
+                last_portal_activity_at = now(),
+                updated_at = now()
+            where id = ${appId}
+          `;
+        } else {
+          await tx`
+            insert into applications
+              (id, owner_user_id, space_id, name, description, last_portal_activity_at, created_at, updated_at)
+            values (${appId}, ${user.id}, ${nextSpaceId}, ${appName}, ${description.value}, now(), now(), now())
+          `;
+        }
+        const appDescription = descriptionProvided ? description.value : (existingApp?.description || "");
 
         const initialNetwork = {
           managed: true,
@@ -5289,17 +5854,22 @@ async function handler(req: Request): Promise<Response> {
           last_applied_at: null,
           last_verified_at: null,
           last_error: "",
-          updated_by: ctx!.user.username,
+          updated_by: user.username,
         };
-        const detail = { ...parseObject(instance.detail), bound_app_name: appName, network: initialNetwork };
+        const detail = {
+          ...parseObject(instance.detail),
+          bound_app_name: appName,
+          bound_app_description: appDescription,
+          network: initialNetwork,
+        };
         delete detail.reserved;
         delete detail.reserved_app_name;
         delete detail.reserved_user_id;
-        const boundAppId = instance.bound_app_id || `app-${randomToken(6)}`;
         const updated = await tx`
           update pool_instances
-          set status = 'InUse', owner_user_id = ${ctx!.user.id}, bound_user = ${ctx!.user.username},
-              bound_app_id = ${boundAppId}, detail = ${detail}::json, error = null, updated_at = now()
+          set status = 'InUse', owner_user_id = ${user.id}, bound_user = ${user.username},
+              bound_app_id = ${appId}, space_id = ${nextSpaceId},
+              detail = ${detail}::json, error = null, updated_at = now()
           where id = ${instance.id} and is_deleted = false and status = 'InCold'
           returning id
         `;
@@ -5308,20 +5878,24 @@ async function handler(req: Request): Promise<Response> {
         await tx`
           insert into tasks (id, kind, mode, pool_id, target_id, title, status, progress, message, payload, result, step, attempts, created_at)
           values (${taskId}, 'allocate', ${mode}, ${pool.id}, ${instance.id}, ${`分配 ${appName}`}, 'pending', 0, '等待 worker',
-                  ${JSON.stringify({ instance_id: instance.id, cloud_mode: detail.cloud_mode || CLOUD_MODE, app_name: appName, network: selection, actor: ctx!.user.username })}::json, '{}'::json, 'start', 0, now())
+                  ${JSON.stringify({ instance_id: instance.id, cloud_mode: detail.cloud_mode || CLOUD_MODE, app_name: appName, app_id: appId, app_description: appDescription, network: selection, actor: user.username })}::json, '{}'::json, 'start', 0, now())
         `;
-        return { taskId, instanceId: instance.id, boundAppId, selection };
+        return { taskId, instanceId: instance.id, appId, appName, appDescription, selection };
       });
       if (result instanceof Response) return result;
       await writeAuditEvent(result.instanceId, "allocate", `分配给应用 ${appName}`, {
         app_name: appName,
+        app_id: result.appId,
+        app_description: result.appDescription,
         user: ctx!.user.username,
         network: result.selection,
       });
       return json({
         task_id: result.taskId,
         instance_id: result.instanceId,
-        app_name: appName,
+        app_id: result.appId,
+        app_name: result.appName,
+        app_description: result.appDescription,
         region_id: regionId,
         network: result.selection,
       });
@@ -6032,18 +6606,24 @@ async function handler(req: Request): Promise<Response> {
       if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
       const conditions: string[] = ["1 = 1"];
       const params: any[] = [];
-      if (url.searchParams.get("include_deleted") !== "true") conditions.push("is_deleted = false");
+      if (url.searchParams.get("include_deleted") !== "true") conditions.push("i.is_deleted = false");
       for (const key of ["mode", "status", "pool_id", "region_id"]) {
         const value = url.searchParams.get(key);
         if (value) {
           params.push(value);
-          conditions.push(`${key} = $${params.length}`);
+          conditions.push(`i.${key} = $${params.length}`);
         }
       }
       const limit = Math.max(1, Math.min(1000, Number(url.searchParams.get("limit") || 300)));
       params.push(limit);
       const rows = await sql.unsafe(
-        `select * from pool_instances where ${conditions.join(" and ")} order by created_at desc limit $${params.length}`,
+        `select i.*, a.name as app_display_name, a.description as app_description, s.name as space_name,
+                u.username as owner_username, u.display_name as owner_display_name
+         from pool_instances i
+         left join applications a on a.id = i.bound_app_id
+         left join spaces s on s.id = i.space_id
+         left join platform_users u on u.id = i.owner_user_id
+         where ${conditions.join(" and ")} order by i.created_at desc limit $${params.length}`,
         params,
       );
       const credentialHealth = await studioCredentialHealthMap();
@@ -6111,8 +6691,32 @@ async function handler(req: Request): Promise<Response> {
 
     if (path === "/api/admin/users" && method === "GET") {
       if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
-      const rows = await sql`select id, username, display_name, role, enabled, created_at, last_login_at from platform_users order by created_at`;
-      return json({ users: rows.map(publicUser) });
+      const rows = await sql`
+        select u.id, u.username, u.display_name, u.role, u.enabled,
+               u.allocation_mode, u.instance_quota, u.created_at, u.last_login_at,
+               s.id as space_id, s.name as space_name, s.max_instances as space_max_instances,
+               (select count(*)::int from pool_instances i where i.owner_user_id = u.id and i.is_deleted = false) as used_instances,
+               (select count(*)::int from applications a where a.owner_user_id = u.id and a.deleted_at is null) as application_count
+        from platform_users u
+        left join lateral (
+          select id, name, max_instances from spaces
+          where owner_user_id = u.id and deleted_at is null
+          order by created_at asc limit 1
+        ) s on true
+        order by u.created_at
+      `;
+      return json({
+        users: rows.map((row: any) => ({
+          ...publicUser(row),
+          used_instances: Number(row.used_instances || 0),
+          application_count: Number(row.application_count || 0),
+          space: row.space_id ? {
+            id: row.space_id,
+            name: row.space_name,
+            max_instances: Number(row.space_max_instances || 0),
+          } : null,
+        })),
+      });
     }
 
     if (path === "/api/admin/users" && method === "POST") {
@@ -6125,7 +6729,7 @@ async function handler(req: Request): Promise<Response> {
       const rows = await sql`
         insert into platform_users (id, username, display_name, password_hash, role, enabled, token_version, created_at, updated_at)
         values (${randomId()}, ${username}, ${body.display_name || username}, ${await hashPassword(String(body.password))}, ${role}, true, 0, now(), now())
-        returning id, username, display_name, role, enabled, created_at, last_login_at
+        returning id, username, display_name, role, enabled, allocation_mode, instance_quota, created_at, last_login_at
       `;
       return json(publicUser(rows[0]));
     }
@@ -6139,28 +6743,213 @@ async function handler(req: Request): Promise<Response> {
       if (!target) return error("用户不存在", 404);
       const nextRole = body.role ?? target.role;
       const nextEnabled = body.enabled ?? target.enabled;
+      const nextMode = body.allocation_mode ?? target.allocation_mode ?? "per_app";
+      if (!["per_app", "per_space"].includes(nextMode)) return error("allocation_mode 无效");
       if (target.role === "admin" && (nextRole !== "admin" || !nextEnabled)) {
         const admins = await sql`select count(*)::int as total from platform_users where role = 'admin' and enabled = true and id != ${id}`;
         if (Number(admins[0].total) === 0) return error("不能停用或降级最后一个管理员");
       }
-      const updated = await sql`
-        update platform_users set
-          display_name = ${body.display_name ?? target.display_name},
-          role = ${nextRole},
-          enabled = ${nextEnabled},
-          password_hash = ${body.password ? await hashPassword(String(body.password)) : target.password_hash},
-          token_version = ${body.password || body.role !== undefined || body.enabled !== undefined ? Number(target.token_version || 0) + 1 : Number(target.token_version || 0)},
-          updated_at = now()
-        where id = ${id}
-        returning id, username, display_name, role, enabled, created_at, last_login_at
+      if (nextMode === "per_app" && (target.allocation_mode || "per_app") === "per_space" && body.force_per_app !== true) {
+        return error("个人空间回退需要按人工 runbook 处理，请先归档空间再切换模式", 409);
+      }
+      const quotaValue = body.instance_quota === undefined ? Number(target.instance_quota || 0) : Number(body.instance_quota);
+      if (!Number.isFinite(quotaValue) || quotaValue < 0) return error("instance_quota 必须是非负整数");
+      const passwordHash = body.password ? await hashPassword(String(body.password)) : target.password_hash;
+      const updated = await sql.begin(async (tx: any) => {
+        const rows = await tx`
+          update platform_users set
+            display_name = ${body.display_name ?? target.display_name},
+            role = ${nextRole},
+            enabled = ${nextEnabled},
+            allocation_mode = ${nextMode},
+            instance_quota = ${Math.floor(quotaValue)},
+            password_hash = ${passwordHash},
+            token_version = ${body.password || body.role !== undefined || body.enabled !== undefined || body.allocation_mode !== undefined ? Number(target.token_version || 0) + 1 : Number(target.token_version || 0)},
+            updated_at = now()
+          where id = ${id}
+          returning id, username, display_name, role, enabled, allocation_mode, instance_quota, created_at, last_login_at
+        `;
+        if (nextMode === "per_space") {
+          const usedRows = await tx`select count(*)::int as total from pool_instances where owner_user_id = ${id} and is_deleted = false`;
+          const used = Number(usedRows[0]?.total || 0);
+          const existing = await tx`select * from spaces where owner_user_id = ${id} and deleted_at is null order by created_at asc limit 1`;
+          const requested = body.space_max_instances === undefined ? null : Number(body.space_max_instances);
+          const maxInstances = requested !== null && Number.isFinite(requested)
+            ? Math.max(0, Math.floor(requested))
+            : Math.max(used, Number(existing[0]?.max_instances || 0));
+          let spaceId = existing[0]?.id;
+          if (spaceId) {
+            await tx`update spaces set max_instances = ${maxInstances}, status = 'active', updated_at = now() where id = ${spaceId}`;
+          } else {
+            spaceId = randomId();
+            await tx`
+              insert into spaces (id, owner_user_id, name, max_instances, status, created_at, updated_at)
+              values (${spaceId}, ${id}, '默认空间', ${maxInstances}, 'active', now(), now())
+            `;
+          }
+          await tx`update applications set space_id = ${spaceId}, updated_at = now() where owner_user_id = ${id} and deleted_at is null`;
+          await tx`update pool_instances set space_id = ${spaceId}, updated_at = now() where owner_user_id = ${id} and is_deleted = false`;
+        }
+        return rows[0];
+      });
+      return json(publicUser(updated));
+    }
+
+    if (path === "/api/idle-reminders/config" && method === "GET") {
+      if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
+      return json({ config: await idleReminderConfig(), defaults: IDLE_REMINDER_DEFAULTS });
+    }
+
+    if (path === "/api/idle-reminders/config" && method === "PUT") {
+      if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
+      const body = await req.json();
+      const config = normalizeIdleConfig(body.config || body);
+      await configSet("idle_reminder", config);
+      await writeAuditEvent(null, "idle_reminder_config", "更新闲置提醒配置", config);
+      return json({ config });
+    }
+
+    if (path === "/api/idle-reminders/scan" && method === "POST") {
+      if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
+      const body = await req.json().catch(() => ({}));
+      return json(await scanIdleApplications(body.force === true));
+    }
+
+    if (path === "/api/admin/spaces" && method === "GET") {
+      if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
+      const rows = await sql`
+        select s.id, s.owner_user_id, s.name, s.max_instances, s.status, s.created_at, s.updated_at,
+               u.username, u.display_name,
+               (select count(*)::int from pool_instances i where i.space_id = s.id and i.is_deleted = false) as used_instances,
+               (select count(*)::int from applications a where a.space_id = s.id and a.deleted_at is null) as application_count,
+               (select count(*)::int from space_expansion_requests r where r.space_id = s.id and r.status = 'pending') as pending_requests
+        from spaces s
+        left join platform_users u on u.id = s.owner_user_id
+        where s.deleted_at is null
+        order by s.created_at
       `;
-      return json(publicUser(updated[0]));
+      return json({
+        spaces: rows.map((row: any) => ({
+          ...row,
+          max_instances: Number(row.max_instances || 0),
+          used_instances: Number(row.used_instances || 0),
+          application_count: Number(row.application_count || 0),
+          pending_requests: Number(row.pending_requests || 0),
+        })),
+      });
+    }
+
+    if (/^\/api\/admin\/spaces\/[^/]+$/.test(path) && method === "PATCH") {
+      if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
+      const id = path.split("/").pop();
+      const rows = await sql`select * from spaces where id = ${id} and deleted_at is null limit 1`;
+      const space: any = rows[0];
+      if (!space) return error("空间不存在", 404);
+      const body = await req.json();
+      let maxInstances = Number(space.max_instances || 0);
+      if (body.max_instances !== undefined) {
+        const parsed = Number(body.max_instances);
+        if (!Number.isFinite(parsed) || parsed < 0) return error("max_instances 必须是非负整数");
+        maxInstances = Math.floor(parsed);
+      }
+      const status = ["active", "archived"].includes(String(body.status || "")) ? String(body.status) : space.status;
+      const name = body.name === undefined ? space.name : String(body.name).trim().slice(0, 160) || space.name;
+      const updated = await sql`
+        update spaces set name = ${name}, max_instances = ${maxInstances}, status = ${status}, updated_at = now()
+        where id = ${id}
+        returning *
+      `;
+      await writeAuditEvent(null, "space_update", "管理员更新个人空间", {
+        space_id: id, max_instances: maxInstances, status, name,
+      });
+      return json(updated[0]);
+    }
+
+    if (path === "/api/admin/space-expansion-requests" && method === "GET") {
+      if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
+      const status = url.searchParams.get("status") || "pending";
+      const rows = await sql`
+        select r.*, s.name as space_name, s.max_instances,
+               u.username, u.display_name,
+               (select count(*)::int from pool_instances i where i.space_id = r.space_id and i.is_deleted = false) as used_instances
+        from space_expansion_requests r
+        join spaces s on s.id = r.space_id
+        left join platform_users u on u.id = s.owner_user_id
+        where r.status = ${status}
+        order by r.created_at desc
+        limit 200
+      `;
+      return json({ requests: rows });
+    }
+
+    if (/^\/api\/admin\/space-expansion-requests\/[^/]+\/approve$/.test(path) && method === "POST") {
+      const adminCtx = await requireAdmin(req);
+      if (!adminCtx) return error("需要管理员权限", 403);
+      const id = path.split("/").slice(-2)[0];
+      const body = await req.json().catch(() => ({}));
+      const result: any = await sql.begin(async (tx: any) => {
+        const reqRows = await tx`select * from space_expansion_requests where id = ${id} for update`;
+        const request: any = reqRows[0];
+        if (!request) return { error: "扩容申请不存在", status: 404 };
+        if (request.status !== "pending") return { error: "该申请已处理", status: 409 };
+        const spaceRows = await tx`select * from spaces where id = ${request.space_id} and deleted_at is null for update`;
+        const space: any = spaceRows[0];
+        if (!space) return { error: "空间不存在", status: 404 };
+        let nextMax: number;
+        if (body.max_instances !== undefined) {
+          const parsed = Number(body.max_instances);
+          if (!Number.isFinite(parsed) || parsed < 0) return { error: "max_instances 必须是非负整数", status: 400 };
+          nextMax = Math.floor(parsed);
+        } else {
+          const granted = Math.max(0, Math.floor(Number(body.granted_instances ?? request.requested_instances) || 0));
+          nextMax = Number(space.max_instances || 0) + granted;
+        }
+        await tx`update spaces set max_instances = ${nextMax}, updated_at = now() where id = ${space.id}`;
+        await tx`
+          update space_expansion_requests
+          set status = 'approved', resolved_at = now(), resolved_by = ${adminCtx.user.username},
+              resolve_note = ${String(body.note || "").slice(0, 500)}
+          where id = ${id}
+        `;
+        return { space_id: space.id, max_instances: nextMax, requested_instances: request.requested_instances };
+      });
+      if (result.error) return error(result.error, result.status);
+      await writeAuditEvent(null, "space_expansion_approve", "批准空间扩容申请", result);
+      return json({ ...result, request_id: id, status: "approved" });
+    }
+
+    if (/^\/api\/admin\/space-expansion-requests\/[^/]+\/reject$/.test(path) && method === "POST") {
+      const adminCtx = await requireAdmin(req);
+      if (!adminCtx) return error("需要管理员权限", 403);
+      const id = path.split("/").slice(-2)[0];
+      const body = await req.json().catch(() => ({}));
+      const rows = await sql`select * from space_expansion_requests where id = ${id} limit 1`;
+      const request: any = rows[0];
+      if (!request) return error("扩容申请不存在", 404);
+      if (request.status !== "pending") return error("该申请已处理", 409);
+      await sql`
+        update space_expansion_requests
+        set status = 'rejected', resolved_at = now(), resolved_by = ${adminCtx.user.username},
+            resolve_note = ${String(body.note || "").slice(0, 500)}
+        where id = ${id}
+      `;
+      await writeAuditEvent(null, "space_expansion_reject", "拒绝空间扩容申请", { request_id: id });
+      return json({ request_id: id, status: "rejected" });
     }
 
     if (/^\/api\/instances\/[^/]+$/.test(path) && method === "GET") {
       if (!(await requireAdmin(req))) return error("需要管理员权限", 403);
       const id = path.split("/").pop();
-      const rows = await sql`select * from pool_instances where id = ${id} limit 1`;
+      const rows = await sql`
+        select i.*, a.name as app_display_name, a.description as app_description, s.name as space_name,
+               u.username as owner_username, u.display_name as owner_display_name
+        from pool_instances i
+        left join applications a on a.id = i.bound_app_id
+        left join spaces s on s.id = i.space_id
+        left join platform_users u on u.id = i.owner_user_id
+        where i.id = ${id}
+        limit 1
+      `;
       if (!rows[0]) return error("实例不存在", 404);
       const credentialHealth = await studioCredentialHealth(id);
       return json({
@@ -6365,11 +7154,12 @@ async function handler(req: Request): Promise<Response> {
       const body = await req.json();
       const appName = String(body.app_name || "").trim();
       if (!appName) return error("请填写应用名称");
+      if (appName.length > 160) return error("应用名不能超过 160 个字符");
       const { inst, detail } = await instanceCloud(id);
       if (!inst) return error("实例不存在或已删除", 404);
       if (!["Available", "InCold"].includes(inst.status)) return error(`实例当前状态为 ${inst.status}，不可分配`);
-      const reservedApp = String(detail.reserved_app_name || "");
-      if (reservedApp && reservedApp !== appName) return error(`该实例保留给应用 ${reservedApp}，不能分配给其他应用`);
+      const reservedApp = String(detail.reserved_app_name || "").slice(0, 160);
+      if (reservedApp && reservedApp.toLowerCase() !== appName.toLowerCase()) return error(`该实例保留给应用 ${reservedApp}，不能分配给其他应用`);
       const poolRows = inst.pool_id ? await sql`select config from pools where id = ${inst.pool_id} limit 1` : [];
       const studioGuard = await studioAllocationGuard(inst, poolRows[0] || {});
       if (studioGuard) return error(studioGuard, 409);
@@ -6398,11 +7188,48 @@ async function handler(req: Request): Promise<Response> {
       delete nextDetail.reserved;
       delete nextDetail.reserved_app_name;
       delete nextDetail.reserved_user_id;
-      const boundAppId = inst.bound_app_id || `app-${randomToken(6)}`;
+      const boundUserRaw = String(body.user || "").trim() || String(inst.bound_user || "");
+      let ownerUserId: string | null = inst.owner_user_id || null;
+      let spaceId: string | null = inst.space_id || null;
+      if (boundUserRaw) {
+        const userRows = await sql`
+          select id, allocation_mode from platform_users
+          where username = ${boundUserRaw.toLowerCase()} or id = ${boundUserRaw}
+          limit 1
+        `;
+        if (userRows[0]) {
+          ownerUserId = userRows[0].id;
+          if (userRows[0].allocation_mode === "per_space") {
+            const spaceRows = await sql`select id from spaces where owner_user_id = ${ownerUserId} and deleted_at is null limit 1`;
+            spaceId = spaceRows[0]?.id || null;
+          } else {
+            spaceId = null;
+          }
+        }
+      }
+      const appDescription = normalizeAppDescription(body.app_description);
+      if (appDescription.error) return error(appDescription.error);
+      const existingAppRows = ownerUserId
+        ? await sql`
+            select * from applications
+            where owner_user_id = ${ownerUserId} and lower(name) = lower(${appName}) and deleted_at is null
+            limit 1
+          `
+        : [];
+      const boundAppId = existingAppRows[0]?.id || inst.bound_app_id || randomId("app-");
+      if (!existingAppRows[0]) {
+        await sql`
+          insert into applications (id, owner_user_id, space_id, name, description, last_portal_activity_at, created_at, updated_at)
+          values (${boundAppId}, ${ownerUserId}, ${spaceId}, ${appName}, ${appDescription.value}, now(), now(), now())
+          on conflict (id) do nothing
+        `;
+      }
       await setInstance(inst.id, {
         status: "InUse",
         bound_app_id: boundAppId,
-        bound_user: String(body.user || "").trim() || inst.bound_user || "demo-user",
+        owner_user_id: ownerUserId,
+        space_id: spaceId,
+        bound_user: boundUserRaw || "demo-user",
         detail: JSON.stringify(nextDetail),
         error: null,
       });
@@ -6453,6 +7280,7 @@ async function handler(req: Request): Promise<Response> {
       const inst: any = rows[0];
       if (!inst) return error("实例不存在或不属于当前用户", 404);
       if (inst.status !== "InUse") return error("实例尚未进入使用状态", 409);
+      await touchApplicationForInstance(inst.id, ctx!.user.id);
       const poolRows = inst.pool_id ? await sql`select config from pools where id = ${inst.pool_id} limit 1` : [];
       const config = poolConfig(poolRows[0]?.config);
       const detail = parseObject(inst.detail);
@@ -6485,6 +7313,7 @@ async function handler(req: Request): Promise<Response> {
       }
       const credential = await readStudioCredential(inst.id);
       if (!credential) return error("Studio 凭据尚未就绪", 409);
+      await touchApplicationForInstance(inst.id, ctx!.user.id);
       await writeAuditEvent(inst.id, "studio_password_reveal", "使用者查看 Studio 密码", { username: ctx!.user.username });
       return json({
         studio_url: access.studio_url,
@@ -6502,6 +7331,7 @@ async function handler(req: Request): Promise<Response> {
       const inst: any = rows[0];
       if (!inst) return error("实例不存在或不属于当前用户", 404);
       if (!inst.supabase_instance_id) return error("实例尚未创建 Supabase 资源", 404);
+      await touchApplicationForInstance(inst.id, ctx!.user.id);
       const detail = parseObject(inst.detail);
       const adapter = cloudAdapter(detail.cloud_mode || CLOUD_MODE, inst.region_id);
       return json(await networkPayload(inst, adapter));
@@ -6520,7 +7350,9 @@ async function handler(req: Request): Promise<Response> {
       const policy = networkPolicy(poolConfig(poolRows[0]?.config));
       if (!policy.allow_user_edit) return error("管理员未开放使用者配置网络白名单", 403);
       try {
-        return json(await changeInstanceNetwork(inst, await req.json(), policy, ctx!.user.username));
+        const result = await changeInstanceNetwork(inst, await req.json(), policy, ctx!.user.username);
+        await touchApplicationForInstance(inst.id, ctx!.user.id);
+        return json(result);
       } catch (err) {
         return error(String(err), 400);
       }
@@ -6539,6 +7371,7 @@ async function handler(req: Request): Promise<Response> {
       if (network.managed && network.state !== "applied") {
         return error(`网络白名单尚未就绪（${network.state}）`, 409);
       }
+      await touchApplicationForInstance(inst.id, ctx!.user.id);
       const adapter = cloudAdapter(detail.cloud_mode || CLOUD_MODE, inst.region_id);
       return json({ ...(await adapter.supabaseEndpoints(inst.supabase_instance_id)), network });
     }
@@ -6556,8 +7389,59 @@ async function handler(req: Request): Promise<Response> {
       if (network.managed && network.state !== "applied") {
         return error(`网络白名单尚未就绪（${network.state}）`, 409);
       }
+      await touchApplicationForInstance(inst.id, ctx!.user.id);
       const adapter = cloudAdapter(detail.cloud_mode || CLOUD_MODE, inst.region_id);
       return json(await adapter.supabaseAuthInfo(inst.supabase_instance_id));
+    }
+
+    if (/^\/api\/(v1\/)?portal\/instances\/[^/]+\/deploy-context$/.test(path) && method === "GET") {
+      const ctx = await authenticate(req);
+      if (!hasScope(ctx, "credentials:read")) return error("API Token 缺少 credentials:read 权限", 403);
+      if (ctx!.scopes === null) return error("部署上下文包含服务端密钥，仅支持 API Token 调用", 403);
+      const id = path.split("/").slice(-2)[0];
+      const rows = await sql`select * from pool_instances where id = ${id} and owner_user_id = ${ctx!.user.id} and is_deleted = false limit 1`;
+      const inst: any = rows[0];
+      if (!inst?.supabase_instance_id) return error("实例不存在或尚未创建 Supabase 资源", 404);
+      if (inst.status !== "InUse") return error("实例尚未进入使用状态", 409);
+      const detail = parseObject(inst.detail);
+      const network = networkView(detail);
+      if (network.managed && network.state !== "applied") {
+        return error(`网络白名单尚未就绪（${network.state}）`, 409);
+      }
+      const adapter = cloudAdapter(detail.cloud_mode || CLOUD_MODE, inst.region_id);
+      const endpoints = await adapter.supabaseEndpoints(inst.supabase_instance_id);
+      const publicEndpoint = (endpoints.instance_endpoints || []).find(
+        (item: any) => String(item.ip_type || "").toLowerCase() === "public"
+          && String(item.port) === "443"
+          && String(item.domain || "") !== "",
+      );
+      if (!publicEndpoint) return error("实例尚未开放公网 HTTPS 入口，请先在门户开启公网访问", 409);
+      const base = `https://${String(publicEndpoint.domain).replace(/\/$/, "")}`;
+      const auth = await adapter.supabaseAuthInfo(inst.supabase_instance_id);
+      const appRows = inst.bound_app_id
+        ? await sql`select * from applications where id = ${inst.bound_app_id} and deleted_at is null limit 1`
+        : [];
+      await touchApplicationForInstance(inst.id, ctx!.user.id);
+      await writeAuditEvent(inst.id, "deploy_context", "Agent 获取部署上下文", {
+        user: ctx!.user.username,
+        app_id: inst.bound_app_id || null,
+      });
+      return json({
+        instance_id: inst.id,
+        app_id: inst.bound_app_id || null,
+        app_name: appRows[0]?.name || String(detail.bound_app_name || inst.app_name || ""),
+        app_description: appRows[0]?.description || String(detail.bound_app_description || ""),
+        space_id: inst.space_id || null,
+        status: inst.status,
+        region_id: inst.region_id,
+        supabase_url: base,
+        anon_key: String(auth.api_keys?.anon_key || ""),
+        service_key: String(auth.api_keys?.service_key || ""),
+        network: { mode: network.mode, state: network.state, cidrs: network.cidrs },
+        skill: "pool-supabase-deploy",
+        builder_skill: "rds-supabase-builder",
+        fetched_at: new Date().toISOString(),
+      }, 200, { "Cache-Control": "no-store" });
     }
 
     if (/^\/api\/tasks\/[^/]+$/.test(path) && method === "GET") {

@@ -307,10 +307,19 @@ export function InstanceDrawer({
       ["规格", instance.instance_class || "—"],
       ["地域 / 可用区", `${instance.region_id} / ${instance.detail?.cloud?.zone_id || "—"}`],
       ["VPC / VSwitch", `${instance.vpc_id || "—"} / ${instance.vswitch_id || "—"}`],
-      ["绑定应用", instance.bound_app_id || "—"],
-      ["应用名称", String(instance.detail?.bound_app_name || "—")],
+      ["资源名", instance.app_name],
+      [
+        "应用名称",
+        instance.app_display_name || String(instance.detail?.bound_app_name || "") || "—",
+      ],
+      [
+        "应用描述",
+        instance.app_description || String(instance.detail?.bound_app_description || "") || "—",
+      ],
+      ["应用 ID", instance.bound_app_id || "—"],
+      ["所有者", instance.owner_display_name || instance.owner_username || instance.bound_user || "—"],
+      ["个人空间", instance.space_name || "—"],
       ["复用策略", instance.status === "InCold" && instance.detail?.reserved ? "仅原应用复用" : "可重新分配"],
-      ["绑定使用者", instance.bound_user || "—"],
       [
         "Agent Runtime",
         instance.detail?.agent_runtime?.enabled
@@ -359,7 +368,9 @@ export function InstanceDrawer({
         onClose={onClose}
         title={
           <span className="flex items-center gap-2">
-            {instance ? instance.app_name : "实例详情"}
+            {instance
+              ? instance.app_display_name || String(instance.detail?.bound_app_name || "") || instance.app_name
+              : "实例详情"}
             {instance ? <StatusBadge status={instance.status} /> : null}
           </span>
         }
@@ -367,6 +378,7 @@ export function InstanceDrawer({
           instance ? (
             <span className="flex items-center gap-2">
               <Badge className={modeMeta?.badge}>{modeMeta?.label}</Badge>
+              <span className="text-slate-500">资源名 {instance.app_name}</span>
               <span className="mono">{compactId(instance.supabase_instance_id, 22)}</span>
             </span>
           ) : (

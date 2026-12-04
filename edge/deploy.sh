@@ -94,6 +94,15 @@ curl -fsS -m 120 -X POST "$BASE/functions/v1/pool-api/api/internal/scheduler/set
 
 if [ "$UI_MODE" = "source" ]; then
   echo "==> build ui"
+  if [ -n "${RDS_SUPABASE_BUILDER_ZIP:-}" ]; then
+    "$ROOT/scripts/stage-skill-assets.sh" \
+      "${POOL_SKILL_VERSION:-v0.1.5}" \
+      "$ROOT/frontend/public/skills" \
+      "$RDS_SUPABASE_BUILDER_ZIP" >/dev/null
+  else
+    rm -rf "$ROOT/frontend/public/skills"
+    echo "warning: 未设置 RDS_SUPABASE_BUILDER_ZIP，本次 UI 不提供同源 Skill 下载包" >&2
+  fi
   if [ ! -d "$ROOT/frontend/node_modules" ]; then
     echo "==> 安装前端依赖"
     (cd "$ROOT/frontend" && npm ci >/dev/null)

@@ -62,14 +62,17 @@ Deno.serve({ port: Number(Deno.env.get("PORT") || 8000) }, (req) => {
   const asset = ASSETS[key];
   if (asset) {
     const ext = key.split(".").pop() || "";
+    const fresh = key === "index.html" || key === "skills/manifest.json" || key.endsWith(".sha256");
     return new Response(decode(asset), {
       headers: {
         "content-type": MIME[ext] || "application/octet-stream",
-        "cache-control": key === "index.html" ? "no-cache" : "public, max-age=31536000, immutable",
+        "cache-control": fresh ? "no-cache" : "public, max-age=31536000, immutable",
       },
     });
   }
-  if (key.startsWith("assets/")) return new Response("Not found", { status: 404 });
+  if (key.startsWith("assets/") || key.startsWith("skills/")) {
+      return new Response("Not found", { status: 404 });
+    }
   return new Response(decode(ASSETS["index.html"]), {
     headers: { "content-type": MIME.html, "cache-control": "no-cache" },
   });

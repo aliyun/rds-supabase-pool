@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="${1:-}"
 if [ -z "$TAG" ]; then
   echo "用法：$0 <release-tag> [output-dir]" >&2
-  echo "例如：$0 v0.1.4" >&2
+  echo "例如：$0 v0.1.5" >&2
   exit 1
 fi
 case "$TAG" in
@@ -16,6 +16,19 @@ case "$TAG" in
 esac
 
 OUT_DIR="${2:-$ROOT/edge/.build/release}"
+BUILDER_ZIP="${RDS_SUPABASE_BUILDER_ZIP:-}"
+if [ -n "$BUILDER_ZIP" ]; then
+  if [ ! -f "$BUILDER_ZIP" ]; then
+    echo "RDS_SUPABASE_BUILDER_ZIP 指向的文件不存在：$BUILDER_ZIP" >&2
+    exit 1
+  fi
+  echo "==> 准备同源 Skill 包"
+  "$ROOT/scripts/stage-skill-assets.sh" "$TAG" "$ROOT/frontend/public/skills" "$BUILDER_ZIP"
+else
+  rm -rf "$ROOT/frontend/public/skills"
+  echo "warning: 未设置 RDS_SUPABASE_BUILDER_ZIP，本次 UI 不提供同源 Skill 下载入口" >&2
+fi
+
 if [ ! -d "$ROOT/frontend/node_modules" ]; then
   echo "==> 安装前端依赖"
   (cd "$ROOT/frontend" && npm ci)

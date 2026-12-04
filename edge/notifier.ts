@@ -119,6 +119,18 @@ Deno.serve({ port: Number(Deno.env.get("PORT") || 8000) }, async (req) => {
   let db: any;
   try {
     db = postgres(adminDbUrl(), pgOptions(adminDbUrl()));
+    const deliver = async (content: string) => {
+      const response = await fetch(target, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ msgtype: "text", text: { content } }),
+        signal: AbortSignal.timeout(10000),
+      });
+      const result: any = await response.json().catch(() => ({}));
+      if (!response.ok || (typeof result.errcode === "number" && result.errcode !== 0)) {
+        throw new Error(`DingTalk HTTP ${response.status} errcode=${result.errcode ?? "?"} ${result.errmsg || ""}`.trim());
+      }
+    };
     const rows = await db`
       select id, component, status, message, detail, attempts, created_at
       from public.alert_outbox
@@ -130,16 +142,7 @@ Deno.serve({ port: Number(Deno.env.get("PORT") || 8000) }, async (req) => {
     let failed = 0;
     for (const row of rows) {
       try {
-        const response = await fetch(target, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ msgtype: "text", text: { content: formatAlert(row) } }),
-          signal: AbortSignal.timeout(10000),
-        });
-        const result: any = await response.json().catch(() => ({}));
-        if (!response.ok || (typeof result.errcode === "number" && result.errcode !== 0)) {
-          throw new Error(`DingTalk HTTP ${response.status} errcode=${result.errcode ?? "?"} ${result.errmsg || ""}`.trim());
-        }
+        await deliver(formatAlert(row));
         await db`update public.alert_outbox set sent_at = now(), attempts = attempts + 1, last_error = null where id = ${row.id}`;
         sent += 1;
       } catch (err) {
@@ -147,7 +150,39 @@ Deno.serve({ port: Number(Deno.env.get("PORT") || 8000) }, async (req) => {
         await db`update public.alert_outbox set attempts = attempts + 1, last_error = ${String(err)} where id = ${row.id}`;
       }
     }
-    return json({ ok: failed === 0, sent, failed, pending: rows.length });
+    let idleRows: any[] = [];
+    try {
+      idleRows = await db`
+        select id, message, attempts, created_at
+        from public.idle_reminder_outbox
+        where sent_at is null
+        order by created_at
+        limit 20
+      `;
+    } catch {
+      idleRows = [];
+    }
+    let idleSent = 0;
+    let idleFailed = 0;
+    for (const row of idleRows) {
+      try {
+        await deliver(`[RDS Supabase Pool] 疑似闲置提醒\n${row.message}\n时间：${formatTime(row.created_at)}`);
+        await db`update public.idle_reminder_outbox set sent_at = now(), attempts = attempts + 1, last_error = null where id = ${row.id}`;
+        idleSent += 1;
+      } catch (err) {
+        idleFailed += 1;
+        await db`update public.idle_reminder_outbox set attempts = attempts + 1, last_error = ${String(err)} where id = ${row.id}`;
+      }
+    }
+    return json({
+      ok: failed === 0 && idleFailed === 0,
+      sent,
+      failed,
+      pending: rows.length,
+      idle_sent: idleSent,
+      idle_failed: idleFailed,
+      idle_pending: idleRows.length,
+    });
   } catch (err) {
     return json({ error: String(err) }, 500);
   } finally {

@@ -24,6 +24,10 @@ RDS Supabase Pool Console is an experimental control plane for pre-warming Supab
 - Agent Runtime is enabled by default for newly prewarmed pooled instances and on return when needed.
 - PostgreSQL tags can be set at creation and fully synchronized for existing single and shared PGs.
 - Users can view Studio and Agent Runtime URLs; Studio credentials are generated per instance with audited reveal and return-time initialization.
+- Application metadata (name, description, owner, space) is stored independently from resource instances; descriptions are editable.
+- Per-user quotas and personal spaces: `per_app` is unlimited by default with an optional quota; `per_space` provides a logical allowance, one app per instance, and expansion requests with admin approval.
+- Suspected-idle reminders based on portal activity, delivered to DingTalk through an outbox; no automatic reclaim, and users can mark an app as active.
+- Agent deployment entry: a deploy-context API plus the `pool-supabase-deploy` skill lets agents fetch endpoints and keys with a PAT, then reuse `rds-supabase-builder` for DDL, RLS and Edge Functions.
 
 ## Architecture
 
@@ -54,7 +58,7 @@ Prerequisites:
 
 ```bash
 export DEPLOY_UI="release"
-export POOL_UI_RELEASE_TAG="v0.1.4"
+export POOL_UI_RELEASE_TAG="v0.1.5"
 
 export INSTANCE_NAME="ra-supabase-xxxxxxxx"
 export POOL_ADMIN_PASSWORD="<strong-password>"
@@ -70,7 +74,7 @@ export DINGTALK_SECRET="SEC..."   # required only for a signed robot
 ./edge/bootstrap.sh
 ```
 
-> Release mode requires `pool-ui-v0.1.4.ts` and its `.sha256` to be uploaded to the corresponding GitHub Release.
+> Release mode requires `pool-ui-v0.1.5.ts` and its `.sha256` to be uploaded to the corresponding GitHub Release.
 > For development or before a release exists, use `DEPLOY_UI=source ./edge/bootstrap.sh` (requires Node/npm).
 > To update the API only, use `DEPLOY_UI=0 ./edge/bootstrap.sh`.
 
@@ -97,7 +101,7 @@ There is no need to rerun `bootstrap.sh` on an existing instance. With `edge/.bo
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 ./edge/upgrade.sh
 ```
 
@@ -107,7 +111,7 @@ Without `.bootstrap.env`, provide the instance name, region and AK/SK:
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 INSTANCE_NAME="ra-xxxxxxxx" \
 REGION="cn-shanghai" \
 ALIBABA_CLOUD_ACCESS_KEY_ID="<AK>" \
@@ -120,7 +124,7 @@ If the existing `WORKER_TOKEN` is unavailable, there is no need to recover it. R
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 INSTANCE_NAME="ra-xxxxxxxx" \
 REGION="cn-shanghai" \
 ALIBABA_CLOUD_ACCESS_KEY_ID="<AK>" \
@@ -148,11 +152,39 @@ python3 -m pip install -e cli
 poolctl login --url https://<domain>/functions/v1/pool-api --token pctl_xxx
 poolctl regions
 poolctl apply --region cn-hangzhou --mode shared --app my-app \
-  --allow-cidr 203.0.113.10/32 --wait
+  --description "Orders backend" --allow-cidr 203.0.113.10/32 --wait
 poolctl connect my-app --env
 poolctl network my-app
+poolctl describe my-app --text "Orders and inventory service"
+poolctl mark-active my-app
+poolctl space
+poolctl space --request 2 --message "Two new business apps"
 poolctl release my-app --yes --wait
 ```
+
+`space` is only available to `per_space` accounts; `per_app` accounts receive
+"personal space not enabled".
+
+### Agent deployment skill
+
+The portal's Deploy entry generates an agent prompt. The companion skill lives
+in `skills/pool-supabase-deploy`: it fetches `deploy-context` with a PAT and
+reuses `rds-supabase-builder` (`run_sql.py`, `functions.py`, `verify_rls.py`).
+Install both skills for the agent and set `POOL_DEPLOY_URL` and
+`POOL_DEPLOY_TOKEN` in its environment; never commit the token.
+
+Run:
+
+```bash
+RDS_SUPABASE_BUILDER_ZIP=/path/to/rds-supabase-builder-v1.1.3.zip \
+  ./scripts/build-skill-release.sh v0.1.5
+```
+
+This produces `pool-supabase-deploy-v0.1.5.zip` and its `.sha256`. The archive
+contains both `pool-supabase-deploy` and `rds-supabase-builder`. UI builds stage
+the same package under `frontend/public/skills/`, so `pool-ui` can serve it
+same-origin. The portal keeps "copy deployment prompt" as the primary action
+and offers the complete package as an optional download.
 
 Use `--public` for all-Internet access when the pool policy allows it. Cold
 instances and returns reset the Supabase instance allowlist to `127.0.0.1`.
@@ -173,6 +205,7 @@ DINGTALK_WEBHOOK="https://..." DINGTALK_SECRET="SEC..." ./edge/upgrade.sh
 
 The optional secrets are updated only when `DINGTALK_WEBHOOK` is explicitly provided; otherwise the existing configuration is preserved.
 - With no webhook configured, failed delivery does not affect the service; `alert_outbox` remains available for inspection.
+- **Suspected-idle reminders** are configured under Settings (enable flag, threshold, repeat period). The worker scans portal activity for `InUse` applications, writes `idle_reminder_outbox`, and `pool-notifier` delivers the message. Nothing is stopped or reclaimed automatically.
 - `pool-ui` is a static function and has no heartbeat; monitor it with cloud monitoring or an external uptime check.
 
 Alert text is written for customers: impact and recommended action come first; internal identifiers and heartbeat timestamps are at the end. A recovery notice is sent when service health returns.

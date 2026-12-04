@@ -38,7 +38,7 @@ export function InstancesPage() {
       if (status !== "all" && instance.status !== status) return false;
       if (keyword) {
         const haystack =
-          `${instance.app_name} ${instance.id} ${instance.supabase_instance_id ?? ""} ${instance.pg_instance_id ?? ""} ${instance.bound_app_id ?? ""}`.toLowerCase();
+          `${instance.app_name} ${instance.app_display_name ?? ""} ${instance.app_description ?? ""} ${instance.owner_username ?? ""} ${instance.owner_display_name ?? ""} ${instance.space_name ?? ""} ${instance.id} ${instance.supabase_instance_id ?? ""} ${instance.pg_instance_id ?? ""} ${instance.bound_app_id ?? ""}`.toLowerCase();
         if (!haystack.includes(keyword.toLowerCase())) return false;
       }
       return true;
@@ -255,7 +255,7 @@ export function InstancesPage() {
 
             {filtered.length ? (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[880px] text-left text-xs">
+                <table className="w-full min-w-[1020px] text-left text-xs">
                   <thead className="bg-white/[0.02] text-[10px] uppercase tracking-wider text-slate-500">
                     <tr>
                       <th className="px-4 py-2.5 font-normal">实例</th>
@@ -307,15 +307,40 @@ export function InstancesPage() {
                             {instance.status === "InCold" && instance.detail?.reserved ? (
                               <div>
                                 <div className="text-slate-300">
-                                  {String(instance.detail.reserved_app_name || instance.bound_app_id || "—")}
+                                  {String(
+                                    instance.app_display_name
+                                      || instance.detail.reserved_app_name
+                                      || instance.bound_app_id
+                                      || "—",
+                                  )}
+                                </div>
+                                <div className="mono mt-0.5 text-[9px] text-slate-600">
+                                  {instance.bound_app_id || ""}
                                 </div>
                                 <div className="text-[10px] text-amber">仅原应用复用</div>
                               </div>
                             ) : instance.bound_app_id ? (
-                              <div>
-                                <div className="mono text-slate-300">{instance.bound_app_id}</div>
-                                <div className="text-[10px] text-slate-600">
-                                  {String(instance.detail?.bound_app_name || instance.bound_user || "—")}
+                              <div className="max-w-[240px]">
+                                <div className="truncate text-slate-200">
+                                  {instance.app_display_name || String(instance.detail?.bound_app_name || "—")}
+                                </div>
+                                {instance.app_description ? (
+                                  <div className="mt-0.5 truncate text-[10px] text-slate-500">
+                                    {instance.app_description}
+                                  </div>
+                                ) : null}
+                                <div className="mono mt-0.5 truncate text-[9px] text-slate-600">
+                                  {instance.bound_app_id}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap gap-1 text-[9px] text-slate-500">
+                                  <span>
+                                    所有者{" "}
+                                    {instance.owner_display_name
+                                      || instance.owner_username
+                                      || instance.bound_user
+                                      || "—"}
+                                  </span>
+                                  {instance.space_name ? <span>· 空间 {instance.space_name}</span> : null}
                                 </div>
                               </div>
                             ) : (

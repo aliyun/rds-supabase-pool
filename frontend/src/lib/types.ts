@@ -299,6 +299,7 @@ export interface Overview {
 export type TaskStatus = "pending" | "running" | "succeeded" | "failed";
 
 export type PlatformRole = "admin" | "user";
+export type AllocationMode = "per_app" | "per_space";
 
 export interface PlatformUser {
   id: string;
@@ -306,9 +307,92 @@ export interface PlatformUser {
   display_name: string;
   role: PlatformRole;
   enabled: boolean;
+  allocation_mode: AllocationMode;
+  instance_quota: number;
   created_at: string | null;
   last_login_at: string | null;
+  used_instances?: number;
+  application_count?: number;
+  space?: SpaceBrief | null;
 }
+
+export interface SpaceBrief {
+  id: string;
+  name: string;
+  max_instances: number;
+  status?: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface QuotaInfo {
+  limit: number;
+  used: number;
+  remaining: number | null;
+  unlimited: boolean;
+  exhausted: boolean;
+}
+
+export interface ApplicationInfo {
+  id: string;
+  owner_user_id: string | null;
+  space_id: string | null;
+  name: string;
+  description: string;
+  space_name?: string | null;
+  instance_id?: string | null;
+  instance_status?: string | null;
+  region_id?: string | null;
+  mode?: PoolMode | null;
+  supabase_instance_id?: string | null;
+  last_portal_activity_at?: string | null;
+  last_instance_activity_at?: string | null;
+  last_idle_reminder_at?: string | null;
+  last_activity_at?: string | null;
+  idle_days?: number | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface SpaceExpansionRequest {
+  id: string;
+  space_id: string;
+  requested_instances: number;
+  message: string;
+  status: string;
+  space_name?: string;
+  max_instances?: number;
+  used_instances?: number;
+  username?: string;
+  display_name?: string;
+  created_at: string | null;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolve_note: string | null;
+}
+
+export interface AdminSpace {
+  id: string;
+  owner_user_id: string;
+  name: string;
+  max_instances: number;
+  status: string;
+  used_instances: number;
+  application_count: number;
+  pending_requests: number;
+  username: string | null;
+  display_name: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface IdleReminderConfig {
+  enabled: boolean;
+  idle_days: number;
+  repeat_days: number;
+}
+
+
 
 export interface AuthStatus {
   configured: boolean;
@@ -345,7 +429,13 @@ export interface PortalRegion {
 export interface PortalInstance {
   id: string;
   app_name: string;
+  app_description?: string;
+  application_id?: string | null;
+  last_activity_at?: string | null;
+  idle_days?: number | null;
   resource_name?: string;
+  space_id?: string | null;
+  space_name?: string | null;
   status: string;
   mode: PoolMode;
   region_id: string;
@@ -368,6 +458,12 @@ export interface PortalInstance {
 
 export interface PortalOverview {
   user: PlatformUser;
+  allocation_mode?: AllocationMode;
+  quota?: QuotaInfo;
+  space?: SpaceBrief | null;
+  idle_policy?: { idle_days: number };
+  pending_expansion?: SpaceExpansionRequest | null;
+  applications?: ApplicationInfo[];
   regions: PortalRegion[];
   instances: PortalInstance[];
   active_count: number;
@@ -440,6 +536,12 @@ export interface Instance {
   mode: PoolMode;
   pool_id: string | null;
   owner_user_id?: string | null;
+  owner_username?: string | null;
+  owner_display_name?: string | null;
+  space_id?: string | null;
+  space_name?: string | null;
+  app_display_name?: string | null;
+  app_description?: string | null;
   status: string;
   app_name: string;
   bound_app_id: string | null;

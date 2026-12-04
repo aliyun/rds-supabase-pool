@@ -144,10 +144,23 @@ def cmd_login(args: argparse.Namespace) -> None:
 def cmd_whoami(args: argparse.Namespace) -> None:
     payload = api(args, "GET", "/api/v1/portal/overview")
     if args.json:
-        output_json(payload.get("user") or {})
+        output_json({
+            "user": payload.get("user") or {},
+            "allocation_mode": payload.get("allocation_mode"),
+            "quota": payload.get("quota"),
+            "space": payload.get("space"),
+        })
         return
     user = payload.get("user") or {}
+    mode = payload.get("allocation_mode") or "per_app"
+    quota = payload.get("quota") or {}
+    space = payload.get("space") or {}
     print(f"{user.get('display_name') or user.get('username')}  {user.get('username')}  {user.get('role')}")
+    if mode == "per_space":
+        print(f"分配模式  per_space · 空间 {space.get('name') or '-'} · 额度 {quota.get('used', 0)}/{quota.get('limit', 0)}")
+    else:
+        limit = quota.get("limit", 0)
+        print(f"分配模式  per_app · 已用 {quota.get('used', 0)} · 配额 {'不限' if not limit else limit}")
 
 
 def cmd_regions(args: argparse.Namespace) -> None:
@@ -180,12 +193,18 @@ def cmd_apps(args: argparse.Namespace) -> None:
         output_json(payload.get("instances") or [])
         return
     instances = payload.get("instances") or []
+    mode = payload.get("allocation_mode") or "per_app"
+    quota = payload.get("quota") or {}
+    if mode == "per_space":
+        space = payload.get("space") or {}
+        print(f"个人空间 {space.get('name') or '-'} · 额度 {quota.get('used', 0)}/{quota.get('limit', 0)}")
     rows = [
         [
             item.get("app_name", ""),
             item.get("region_name", ""),
             item.get("mode", ""),
             item.get("status", ""),
+            item.get("space_name") or "-",
             "yes" if item.get("reserved") else "no",
             item.get("id", ""),
             item.get("supabase_instance_id") or "-",
@@ -195,7 +214,7 @@ def cmd_apps(args: argparse.Namespace) -> None:
     if not rows:
         print("当前没有应用实例")
         return
-    output_table(["APP", "REGION", "MODE", "STATUS", "RESERVED", "INSTANCE", "SUPABASE"], rows)
+    output_table(["APP", "REGION", "MODE", "STATUS", "SPACE", "RESERVED", "INSTANCE", "SUPABASE"], rows)
 
 
 def cmd_apply(args: argparse.Namespace) -> None:
@@ -205,6 +224,8 @@ def cmd_apply(args: argparse.Namespace) -> None:
     elif args.allow_cidr:
         network = {"mode": "restricted", "cidrs": args.allow_cidr}
     body = {"region_id": args.region, "app_name": args.app, "mode": args.mode}
+    if args.description:
+        body["app_description"] = args.description
     if network is not None:
         body["network"] = network
     payload = api(args, "POST", "/api/v1/portal/instances/apply", body)
@@ -239,6 +260,10 @@ def cmd_get(args: argparse.Namespace) -> None:
             output_json(instance)
             return
         print(f"应用      {instance.get('app_name')}")
+        if instance.get("app_description"):
+            print(f"描述      {instance.get('app_description')}")
+        if instance.get("space_name"):
+            print(f"空间      {instance.get('space_name')}")
         print(f"地域      {instance.get('region_name')} / {instance.get('region_id')}")
         print(f"池模式    {instance.get('mode')}")
         print(f"状态      {instance.get('status')}")
@@ -348,6 +373,74 @@ def cmd_release(args: argparse.Namespace) -> None:
             print(f"已归还：{args.app} 保留给同名应用复用")
 
 
+def cmd_space(args: argparse.Namespace) -> None:
+    if args.request:
+        body = {
+            "requested_instances": args.request,
+            "message": args.message or "",
+        }
+        payload = api(args, "POST", "/api/v1/portal/space/expansion-requests", body)
+        output_json(payload) if args.json else print(
+            f"扩容申请已提交：增加 {payload.get('requested_instances')} 个实例额度，status={payload.get('status')}"
+        )
+        return
+    payload = api(args, "GET", "/api/v1/portal/space")
+    if args.json:
+        output_json(payload)
+        return
+    space = payload.get("space") or {}
+    quota = payload.get("quota") or {}
+    pending = payload.get("pending_expansion")
+    print(f"空间      {space.get('name') or '-'} ({space.get('id') or '-'})")
+    print(f"额度      {quota.get('used', 0)}/{quota.get('limit', 0)}，剩余 {quota.get('remaining', 0)}")
+    if pending:
+        print(f"待审批    增加 {pending.get('requested_instances')} 个额度，提交于 {pending.get('created_at')}")
+    apps = payload.get("applications") or []
+    if not apps:
+        print("空间内暂无应用")
+        return
+    rows = [
+        [
+            app.get("name", ""),
+            app.get("instance_status") or "-",
+            app.get("space_name") or "-",
+            str(app.get("description") or "-")[:40],
+            app.get("id", ""),
+        ]
+        for app in apps
+    ]
+    output_table(["APP", "STATUS", "SPACE", "DESCRIPTION", "APP_ID"], rows)
+
+
+def application_id_for(instance: dict[str, Any]) -> str:
+    app_id = instance.get("application_id") or instance.get("bound_app_id")
+    if not app_id:
+        raise PoolCtlError("该实例尚未关联应用")
+    return str(app_id)
+
+
+def cmd_describe(args: argparse.Namespace) -> None:
+    overview = api(args, "GET", "/api/v1/portal/overview")
+    instance = find_app(overview, args.app)
+    app_id = application_id_for(instance)
+    payload = api(args, "PATCH", f"/api/v1/portal/applications/{app_id}", {"description": args.text})
+    if args.json:
+        output_json(payload)
+        return
+    print(f"应用描述已更新：{args.app} · {args.text}")
+
+
+def cmd_mark_active(args: argparse.Namespace) -> None:
+    overview = api(args, "GET", "/api/v1/portal/overview")
+    instance = find_app(overview, args.app)
+    app_id = application_id_for(instance)
+    payload = api(args, "POST", f"/api/v1/portal/applications/{app_id}/mark-active")
+    if args.json:
+        output_json(payload)
+        return
+    print(f"已标记为使用中：{args.app}")
+
+
 def shell_quote(value: str) -> str:
     if not value:
         return "''"
@@ -384,6 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     apply_cmd.add_argument("--app", required=True, help="应用名称")
     apply_cmd.add_argument("--region", required=True, help="地域 ID")
     apply_cmd.add_argument("--mode", required=True, choices=["single", "shared"], help="池模式")
+    apply_cmd.add_argument("--description", default="", help="应用描述，最多 300 字")
     apply_cmd.add_argument("--allow-cidr", action="append", default=[], help="允许访问的 IP/CIDR，可重复")
     apply_cmd.add_argument("--public", action="store_true", help="允许任意公网地址访问")
     apply_cmd.add_argument("--wait", action="store_true", help="等待任务完成")
@@ -417,6 +511,20 @@ def build_parser() -> argparse.ArgumentParser:
     release.add_argument("--yes", action="store_true")
     release.add_argument("--wait", action="store_true")
     release.set_defaults(func=cmd_release)
+
+    space = sub.add_parser("space", help="查看个人空间额度，或提交扩容申请", parents=[common])
+    space.add_argument("--request", type=int, help="申请增加的实例额度")
+    space.add_argument("--message", default="", help="扩容申请说明")
+    space.set_defaults(func=cmd_space)
+
+    describe = sub.add_parser("describe", help="更新应用描述", parents=[common])
+    describe.add_argument("app")
+    describe.add_argument("--text", required=True, help="新的应用描述，最多 300 字")
+    describe.set_defaults(func=cmd_describe)
+
+    mark_active = sub.add_parser("mark-active", help="标记应用为使用中（重置闲置计时）", parents=[common])
+    mark_active.add_argument("app")
+    mark_active.set_defaults(func=cmd_mark_active)
     return parser
 
 

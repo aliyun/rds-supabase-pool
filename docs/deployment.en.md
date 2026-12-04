@@ -19,7 +19,7 @@ The deployment script does not create the control-plane instance.
 
 ```bash
 export DEPLOY_UI="release"
-export POOL_UI_RELEASE_TAG="v0.1.4"
+export POOL_UI_RELEASE_TAG="v0.1.5"
 
 export INSTANCE_NAME="ra-supabase-xxxxxxxx"
 export POOL_ADMIN_PASSWORD="<strong-password>"
@@ -51,7 +51,7 @@ performs a health check.
 ### UI deployment modes
 
 Customer deployments use a prebuilt GitHub Release artifact and do not require
-Node/npm. The corresponding release must contain `pool-ui-v0.1.4.ts` and its
+Node/npm. The corresponding release must contain `pool-ui-v0.1.5.ts` and its
 `.sha256`; the script verifies the checksum and aborts on mismatch.
 
 For source development or release building, use `DEPLOY_UI=source` (requires
@@ -64,12 +64,28 @@ DEPLOY_UI=source ./edge/bootstrap.sh
 To update only the API, use `DEPLOY_UI=0`. Build release assets with:
 
 ```bash
-./scripts/build-ui-release.sh v0.1.4
+RDS_SUPABASE_BUILDER_ZIP=/path/to/rds-supabase-builder-v1.1.3.zip \
+  ./scripts/build-ui-release.sh v0.1.5
 ```
 
-Then upload `edge/.build/release/pool-ui-v0.1.4.ts` and `.sha256` to the
+Providing the builder package stages the complete skill archive under
+`frontend/public/skills/` so `pool-ui` can serve it same-origin. Without it the
+UI still builds normally, but the portal hides the optional download entry.
+Then upload `edge/.build/release/pool-ui-v0.1.5.ts` and `.sha256` to the
 corresponding GitHub Release. `POOL_UI_RELEASE_REPO` and
 `POOL_UI_RELEASE_URL` can override the default download location.
+
+Package the agent deployment skill separately:
+
+```bash
+RDS_SUPABASE_BUILDER_ZIP=/path/to/rds-supabase-builder-v1.1.3.zip \
+  ./scripts/build-skill-release.sh v0.1.5
+```
+
+Upload `pool-supabase-deploy-v0.1.5.zip` and `.sha256`. The archive contains
+both `pool-supabase-deploy` and `rds-supabase-builder`, with no keys or
+instance addresses. For `DEPLOY_UI=source`, set the same variable to enable the
+portal's optional complete-package download; otherwise the entry is hidden.
 
 ## 4. Initialize
 
@@ -85,7 +101,7 @@ corresponding GitHub Release. `POOL_UI_RELEASE_REPO` and
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 ./edge/upgrade.sh
 ```
 
@@ -96,7 +112,16 @@ need to be invoked by customers.
 
 To keep the UI settings saved in `.bootstrap.env`, you can also run
 `./edge/upgrade.sh` directly, or change `POOL_UI_RELEASE_TAG` in that file to
-`v0.1.4`.
+`v0.1.5`.
+
+v0.1.5 upgrade notes:
+
+- The first request migrates the schema automatically: adds `spaces`, `applications`, `application_profiles`, `space_expansion_requests`, and new columns on users, instances and applications.
+- Existing instances are backfilled into `applications` by `owner + lower(app_name)` and receive `bound_app_id`. Back up the control database before upgrading.
+- `upgrade.sh` redeploys `pool-notifier` and re-hooks the watchdog so both `idle_reminder_outbox` and `alert_outbox` trigger delivery.
+- Idle reminders are enabled by default (14-day threshold, 7-day repeat). Without `DINGTALK_WEBHOOK` rows are queued but not sent.
+- `per_space -> per_app` is not automatic: return space instances, delete resources that should not be kept, archive the space, switch `allocation_mode` in the control database, and clear `space_id` references.
+- The agent deployment skill lives in `skills/pool-supabase-deploy` and depends on `rds-supabase-builder`.
 
 ### 5.2 Without edge/.bootstrap.env
 
@@ -105,7 +130,7 @@ and AK/SK:
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 INSTANCE_NAME="ra-xxxxxxxx" \
 REGION="cn-shanghai" \
 ALIBABA_CLOUD_ACCESS_KEY_ID="<AK>" \
@@ -123,7 +148,7 @@ instance lookup:
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 SUPABASE_URL="https://<domain>" \
 SUPABASE_SERVICE_KEY="<service-key>" \
 WORKER_TOKEN="<existing worker token>" \
@@ -141,7 +166,7 @@ re-hooks the scheduler:
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 INSTANCE_NAME="ra-xxxxxxxx" \
 REGION="cn-shanghai" \
 ALIBABA_CLOUD_ACCESS_KEY_ID="<AK>" \

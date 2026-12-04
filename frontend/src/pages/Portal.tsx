@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import {
   ArrowRight,
   Boxes,
+  Clock3,
   Copy,
   Database,
+  Download,
   Globe2,
   KeyRound,
+  Layers,
+  Pencil,
   Plus,
   RefreshCw,
   Rocket,
@@ -39,6 +43,7 @@ import {
   Field,
   Input,
   Modal,
+  Progress,
   Select,
   Spinner,
   StatusBadge,
@@ -55,10 +60,14 @@ export function PortalApp() {
   const [applyRegion, setApplyRegion] = useState<string>("");
   const [applyMode, setApplyMode] = useState<"single" | "shared">("shared");
   const [applyAppName, setApplyAppName] = useState("");
+  const [applyDescription, setApplyDescription] = useState("");
   const [connectionTarget, setConnectionTarget] = useState<PortalInstance | null>(null);
   const [accessTarget, setAccessTarget] = useState<PortalInstance | null>(null);
   const [networkTarget, setNetworkTarget] = useState<PortalInstance | null>(null);
   const [releaseTarget, setReleaseTarget] = useState<PortalInstance | null>(null);
+  const [deployTarget, setDeployTarget] = useState<PortalInstance | null>(null);
+  const [appEditTarget, setAppEditTarget] = useState<{ id: string; name: string; description: string } | null>(null);
+  const [expansionOpen, setExpansionOpen] = useState(false);
   const [tokensOpen, setTokensOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
   const { push } = useToast();
@@ -110,6 +119,7 @@ export function PortalApp() {
     setApplyRegion(targetRegion?.region_id || "");
     setApplyMode(targetPool?.mode || mode || "shared");
     setApplyAppName("");
+    setApplyDescription("");
     setApplyOpen(true);
   };
 
@@ -117,8 +127,28 @@ export function PortalApp() {
     setApplyRegion(instance.region_id);
     setApplyMode(instance.mode);
     setApplyAppName(instance.reserved_app_name || instance.app_name);
+    setApplyDescription(instance.app_description || "");
     setApplyOpen(true);
   };
+
+  const markActive = async (applicationId?: string | null) => {
+    if (!applicationId) return;
+    try {
+      await api.markApplicationActive(applicationId);
+      push("success", "已标记为使用中");
+      void load();
+    } catch (err) {
+      push("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const idleDays = data?.idle_policy?.idle_days ?? 14;
+  const spaceApps = data?.applications ?? [];
+  const spaceInstances = data?.instances ?? [];
+  const quotaUsed = data?.quota?.used ?? 0;
+  const quotaLimit = data?.quota?.limit ?? 0;
+  const quotaRemaining = data?.quota?.remaining;
+  const quotaExhausted = data?.quota?.exhausted === true;
 
   if (loading && !data) {
     return (
@@ -201,6 +231,141 @@ export function PortalApp() {
             tone="sky"
           />
         </div>
+
+        {data?.allocation_mode === "per_space" && data.space ? (
+          <Card className="p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-violet/25 bg-violet/[0.06] text-violet">
+                  <Layers size={17} />
+                </span>
+                <div>
+                  <div className="display-title text-sm text-slate-200">{data.space.name}</div>
+                  <div className="mt-1 text-[11px] leading-5 text-slate-500">
+                    个人空间模式 · 一应用一实例，额度为逻辑上限，不预分配实例；额度用完可提交扩容申请。
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="secondary" icon={<Rocket size={12} />} onClick={() => openApply()}>
+                  空间内新建应用
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<Plus size={12} />}
+                  disabled={!!data.pending_expansion}
+                  onClick={() => setExpansionOpen(true)}
+                >
+                  {data.pending_expansion ? "扩容申请待处理" : "申请扩容"}
+                </Button>
+              </div>
+            </div>
+            <div className="mt-4 grid gap-3 sm:grid-cols-3">
+              <div className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5">
+                <div className="text-[10px] text-slate-500">实例额度</div>
+                <div className="mono mt-1 text-sm text-slate-200">
+                  {quotaUsed} <span className="text-[10px] text-slate-500">/ {quotaLimit}</span>
+                </div>
+                <Progress
+                  className="mt-2"
+                  value={quotaLimit ? Math.min(100, (quotaUsed / quotaLimit) * 100) : 0}
+                  tone={quotaExhausted ? "amber" : "violet"}
+                />
+              </div>
+              <div className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5">
+                <div className="text-[10px] text-slate-500">剩余额度</div>
+                <div className="mono mt-1 text-sm text-acid">
+                  {quotaRemaining === null ? "不限" : quotaRemaining ?? 0}
+                </div>
+                <div className="mt-2 text-[9px] text-slate-600">归还实例不释放额度，删除由管理员执行</div>
+              </div>
+              <div className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5">
+                <div className="text-[10px] text-slate-500">空间应用</div>
+                <div className="mono mt-1 text-sm text-cyan-300">{spaceApps.length}</div>
+                <div className="mt-2 text-[9px] text-slate-600">
+                  使用中 {spaceInstances.filter((item) => item.status === "InUse").length}
+                </div>
+              </div>
+            </div>
+            {data.pending_expansion ? (
+              <div className="mt-3 rounded-lg border border-amber/25 bg-amber/[0.06] px-3 py-2.5 text-[10px] leading-5 text-amber">
+                已提交扩容申请：增加 {data.pending_expansion.requested_instances} 个实例额度，
+                {data.pending_expansion.created_at ? `提交于 ${relativeTime(data.pending_expansion.created_at)}` : ""}，等待管理员处理。
+              </div>
+            ) : null}
+            <div className="mt-4">
+              <div className="flex items-center justify-between">
+                <div className="display-title text-xs text-slate-300">空间应用</div>
+                <span className="text-[10px] text-slate-600">应用名创建后不可修改；描述可随时编辑</span>
+              </div>
+              {spaceApps.length ? (
+                <div className="mt-2 grid gap-2 md:grid-cols-2">
+                  {spaceApps.map((app) => {
+                    const instance = spaceInstances.find((item) => item.id === app.instance_id) || null;
+                    const idle = instance?.status === "InUse" && Number(app.idle_days ?? 0) >= idleDays;
+                    return (
+                      <div
+                        key={app.id}
+                        className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[12px] text-slate-200">{app.name}</span>
+                              {instance ? <StatusBadge status={instance.status} /> : null}
+                              {idle ? (
+                                <Badge className="border-amber/25 bg-amber/[0.07] text-amber">疑似闲置</Badge>
+                              ) : null}
+                            </div>
+                            <div className="mt-1 line-clamp-2 text-[10px] leading-5 text-slate-500">
+                              {app.description || "暂无描述"}
+                            </div>
+                            <div className="mono mt-1 text-[9px] text-slate-600">{app.id}</div>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-end gap-1">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<Pencil size={11} />}
+                              onClick={() => setAppEditTarget(app)}
+                            >
+                              描述
+                            </Button>
+                            {instance?.status === "InUse" ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={<Clock3 size={11} />}
+                                onClick={() => void markActive(app.id)}
+                              >
+                                标记使用中
+                              </Button>
+                            ) : null}
+                            {instance?.status === "InUse" ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={<Rocket size={11} />}
+                                onClick={() => setDeployTarget(instance)}
+                              >
+                                部署
+                              </Button>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="mt-2 rounded-lg border border-dashed border-edge px-3 py-5 text-center text-[11px] text-slate-500">
+                  空间内还没有应用，点击「空间内新建应用」开始。
+                </div>
+              )}
+            </div>
+          </Card>
+        ) : null}
 
         <Card className="p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -312,7 +477,19 @@ export function PortalApp() {
                     return (
                     <tr key={instance.id} className="border-t border-edge/60">
                       <td className="px-4 py-3">
-                        <div className="text-[12px] text-slate-200">{instance.app_name}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[12px] text-slate-200">{instance.app_name}</span>
+                          {instance.space_name ? (
+                            <Badge className="border-violet/25 bg-violet/[0.07] text-violet">
+                              {instance.space_name}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        {instance.app_description ? (
+                          <div className="mt-0.5 max-w-[280px] truncate text-[10px] text-slate-500">
+                            {instance.app_description}
+                          </div>
+                        ) : null}
                         <div className="mono text-[10px] text-slate-600">{instance.bound_app_id || instance.id}</div>
                       </td>
                       <td className="px-3 py-3">
@@ -331,6 +508,11 @@ export function PortalApp() {
                             <Badge className="border-rose/25 bg-rose/[0.07] text-rose">已有使用中实例</Badge>
                           ) : hasReservedDuplicate ? (
                             <Badge className="border-rose/25 bg-rose/[0.07] text-rose">重复保留实例</Badge>
+                          ) : null}
+                          {instance.status === "InUse" && Number(instance.idle_days ?? 0) >= idleDays ? (
+                            <Badge className="border-amber/25 bg-amber/[0.07] text-amber">
+                              疑似闲置 {Math.floor(Number(instance.idle_days ?? 0))} 天
+                            </Badge>
                           ) : null}
                         </div>
                         {instance.error ? (
@@ -361,6 +543,42 @@ export function PortalApp() {
                               onClick={() => setAccessTarget(instance)}
                             >
                               访问信息
+                            </Button>
+                          ) : null}
+                          {instance.status === "InUse" ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<Rocket size={12} />}
+                              onClick={() => setDeployTarget(instance)}
+                            >
+                              部署
+                            </Button>
+                          ) : null}
+                          {instance.application_id ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<Pencil size={12} />}
+                              onClick={() =>
+                                setAppEditTarget({
+                                  id: instance.application_id!,
+                                  name: instance.app_name,
+                                  description: instance.app_description || "",
+                                })
+                              }
+                            >
+                              描述
+                            </Button>
+                          ) : null}
+                          {instance.status === "InUse" && Number(instance.idle_days ?? 0) >= idleDays ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<Clock3 size={12} />}
+                              onClick={() => void markActive(instance.application_id)}
+                            >
+                              标记使用中
                             </Button>
                           ) : null}
                           {instance.status === "InUse" ? (
@@ -458,6 +676,7 @@ export function PortalApp() {
         initialRegion={applyRegion}
         initialMode={applyMode}
         initialAppName={applyAppName}
+        initialDescription={applyDescription}
         onApplied={() => {
           setApplyOpen(false);
           void load();
@@ -487,6 +706,37 @@ export function PortalApp() {
         onReleased={() => {
           setReleaseTarget(null);
           push("success", "归还任务已提交，实例将保留给同名应用复用");
+          void load();
+        }}
+      />
+      {deployTarget ? (
+        <DeployModal
+          instance={deployTarget}
+          onClose={() => setDeployTarget(null)}
+          onOpenTokens={() => {
+            setDeployTarget(null);
+            setTokensOpen(true);
+          }}
+        />
+      ) : null}
+      {appEditTarget ? (
+        <ApplicationEditModal
+          app={appEditTarget}
+          onClose={() => setAppEditTarget(null)}
+          onSaved={() => {
+            setAppEditTarget(null);
+            void load();
+          }}
+        />
+      ) : null}
+      <SpaceExpansionModal
+        open={expansionOpen}
+        quotaLimit={quotaLimit}
+        quotaUsed={quotaUsed}
+        pending={data?.pending_expansion ?? null}
+        onClose={() => setExpansionOpen(false)}
+        onSubmitted={() => {
+          setExpansionOpen(false);
           void load();
         }}
       />
@@ -571,6 +821,7 @@ function ApplyModal({
   initialRegion,
   initialMode,
   initialAppName,
+  initialDescription,
   onApplied,
 }: {
   open: boolean;
@@ -579,12 +830,14 @@ function ApplyModal({
   initialRegion: string;
   initialMode: "single" | "shared";
   initialAppName: string;
+  initialDescription: string;
   onApplied: () => void;
 }) {
   const { push } = useToast();
   const [regionId, setRegionId] = useState(initialRegion);
   const [mode, setMode] = useState<"single" | "shared">(initialMode);
   const [appName, setAppName] = useState(initialAppName);
+  const [description, setDescription] = useState(initialDescription);
   const [networkMode, setNetworkMode] = useState<"restricted" | "public">("restricted");
   const [cidrs, setCidrs] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -605,12 +858,13 @@ function ApplyModal({
     setRegionId(region?.region_id || "");
     setMode(pool?.mode || initialMode);
     setAppName(initialAppName);
+    setDescription(initialDescription);
     setNetworkMode("restricted");
     setCidrs("");
     setError(null);
     // 轮询更新 regions 时不要重置用户正在填写的表单
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialRegion, initialMode, initialAppName]);
+  }, [open, initialRegion, initialMode, initialAppName, initialDescription]);
 
   const selectedRegion = regions.find((item) => item.region_id === regionId);
   const selectedPool = selectedRegion?.pools.find((item) => item.mode === mode) || selectedRegion?.pools[0] || null;
@@ -643,7 +897,13 @@ function ApplyModal({
                 : [],
           }
         : undefined;
-      await api.portalApply({ region_id: regionId, app_name: appName.trim(), mode, network });
+      await api.portalApply({
+        region_id: regionId,
+        app_name: appName.trim(),
+        app_description: description.trim() || undefined,
+        mode,
+        network,
+      });
       push("success", "申请已提交，实例正在唤醒");
       onApplied();
     } catch (err) {
@@ -706,13 +966,22 @@ function ApplyModal({
             <MiniMetric label="当前使用中" value={selectedPool.in_use} tone="cyan" />
           </div>
         ) : null}
-        <Field label="应用名称" hint="同名应用会优先唤醒保留实例">
+        <Field label="应用名称" hint="同名应用会优先唤醒保留实例；创建后不可修改">
           <Input
             value={appName}
             onChange={(event) => setAppName(event.target.value)}
             placeholder="例如：vibe-app-orders"
             maxLength={60}
             autoFocus
+          />
+        </Field>
+        <Field label="应用描述" hint="可选，最多 300 字，便于区分用途">
+          <textarea
+            value={description}
+            onChange={(event) => setDescription(event.target.value.slice(0, 300))}
+            rows={2}
+            placeholder="例如：订单系统后端，负责订单与库存"
+            className="input-base resize-none"
           />
         </Field>
         {canEditNetwork ? (
@@ -795,7 +1064,12 @@ function DeveloperDocsModal({
     ["GET", "/api/v1/portal/instances/{instance_id}/auth-info", "credentials:read", "获取 API 密钥"],
     ["GET", "/api/v1/portal/instances/{instance_id}/network", "network:read", "查看网络白名单"],
     ["PATCH", "/api/v1/portal/instances/{instance_id}/network", "network:write", "更新网络白名单"],
+    ["GET", "/api/v1/portal/instances/{instance_id}/deploy-context", "credentials:read", "Agent 部署上下文（仅 API Token）"],
     ["POST", "/api/v1/portal/instances/{instance_id}/release", "instances:release", "归还实例（不可删除）"],
+    ["GET", "/api/v1/portal/space", "instances:read", "个人空间额度、应用与实例"],
+    ["POST", "/api/v1/portal/space/expansion-requests", "instances:apply", "提交空间扩容申请"],
+    ["PATCH", "/api/v1/portal/applications/{app_id}", "instances:apply", "编辑应用描述"],
+    ["POST", "/api/v1/portal/applications/{app_id}/mark-active", "instances:apply", "标记应用为使用中"],
   ];
 
   return (
@@ -1186,6 +1460,345 @@ function TokenModal({ open, onClose }: { open: boolean; onClose: () => void }) {
             poolctl apply --region cn-chengdu --mode shared --app my-app --wait
           </span>{" "}
           · <span className="mono text-slate-400">poolctl connect my-app --env</span>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function ApplicationEditModal({
+  app,
+  onClose,
+  onSaved,
+}: {
+  app: { id: string; name: string; description: string };
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { push } = useToast();
+  const [description, setDescription] = useState(app.description || "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await api.updateApplicationDescription(app.id, description.trim());
+      push("success", "应用描述已更新");
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="编辑应用描述"
+      subtitle={`${app.name} · 应用名创建后不可修改`}
+      width="max-w-lg"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            取消
+          </Button>
+          <Button variant="primary" loading={saving} onClick={() => void submit()}>
+            保存描述
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <Field label="应用描述" hint="最多 300 字">
+          <textarea
+            value={description}
+            onChange={(event) => setDescription(event.target.value.slice(0, 300))}
+            rows={4}
+            placeholder="说明这个应用负责什么，便于后续识别"
+            className="input-base resize-none"
+          />
+        </Field>
+        <div className="mono text-[10px] text-slate-600">{app.id}</div>
+        {error ? (
+          <div className="rounded-lg border border-rose/30 bg-rose/[0.07] px-3 py-2.5 text-[11px] text-rose">
+            {error}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}
+
+function SpaceExpansionModal({
+  open,
+  quotaLimit,
+  quotaUsed,
+  pending,
+  onClose,
+  onSubmitted,
+}: {
+  open: boolean;
+  quotaLimit: number;
+  quotaUsed: number;
+  pending: PortalOverview["pending_expansion"];
+  onClose: () => void;
+  onSubmitted: () => void;
+}) {
+  const { push } = useToast();
+  const [count, setCount] = useState(1);
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setCount(1);
+    setMessage("");
+    setError(null);
+  }, [open]);
+
+  const submit = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await api.requestSpaceExpansion({ requested_instances: count, message: message.trim() });
+      push("success", "扩容申请已提交，等待管理员处理");
+      onSubmitted();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="申请空间扩容"
+      subtitle={`当前额度 ${quotaUsed} / ${quotaLimit}`}
+      width="max-w-md"
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={!!pending}
+            onClick={() => void submit()}
+          >
+            提交申请
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {pending ? (
+          <div className="rounded-lg border border-amber/25 bg-amber/[0.06] px-3 py-2.5 text-[11px] leading-5 text-amber">
+            已有一条待处理的扩容申请（增加 {pending.requested_instances} 个实例额度），请等待管理员处理后再提交。
+          </div>
+        ) : null}
+        <Field label="申请增加实例额度" hint="1~100 台，管理员审批后生效">
+          <Input
+            type="number"
+            min={1}
+            max={100}
+            value={count}
+            onChange={(event) => setCount(Math.max(1, Math.min(100, Number(event.target.value) || 1)))}
+          />
+        </Field>
+        <Field label="申请说明" hint="可选，说明用途便于管理员评估">
+          <textarea
+            value={message}
+            onChange={(event) => setMessage(event.target.value.slice(0, 500))}
+            rows={3}
+            placeholder="例如：新增两个业务应用，需要额外 2 台实例"
+            className="input-base resize-none"
+          />
+        </Field>
+        {error ? (
+          <div className="rounded-lg border border-rose/30 bg-rose/[0.07] px-3 py-2.5 text-[11px] text-rose">
+            {error}
+          </div>
+        ) : null}
+      </div>
+    </Modal>
+  );
+}
+
+type SkillPackageManifest = {
+  name: string;
+  version: string;
+  file: string;
+  sha256: string;
+  includes_builder: boolean;
+  built_at: string;
+};
+
+function DeployModal({
+  instance,
+  onClose,
+  onOpenTokens,
+}: {
+  instance: PortalInstance;
+  onClose: () => void;
+  onOpenTokens: () => void;
+}) {
+  const { push } = useToast();
+  const apiRoot = `${window.location.origin}${API_BASE}`;
+  const contextUrl = `${apiRoot}/v1/portal/instances/${instance.id}/deploy-context`;
+  const uiBase = ((window as { __POOL_UI_BASE__?: string }).__POOL_UI_BASE__ || "").replace(/\/$/, "");
+  const packageBase = `${window.location.origin}${uiBase}/skills`;
+  const manifestUrl = `${packageBase}/manifest.json`;
+  const [skillPackage, setSkillPackage] = useState<SkillPackageManifest | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await fetch(`${manifestUrl}?t=${Date.now()}`, { cache: "no-store" });
+        if (!response.ok) return;
+        const data = (await response.json()) as SkillPackageManifest;
+        if (!cancelled && data?.file && data?.sha256) setSkillPackage(data);
+      } catch {
+        // 同源 Skill 包是可选入口；未构建时不展示下载卡片
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [manifestUrl]);
+
+  const packageUrl = skillPackage
+    ? `${packageBase}/${skillPackage.file}?v=${encodeURIComponent(skillPackage.sha256.slice(0, 12))}`
+    : "";
+  const prompt = [
+    "请使用 pool-supabase-deploy 技能，为我的 RDS Supabase 应用部署数据库表和 Edge Function。",
+    "",
+    "部署上下文接口：",
+    `GET ${contextUrl}`,
+    "Authorization: Bearer <我的 API Token>",
+    "",
+    ...(packageUrl
+      ? [
+          `如尚未安装该 Skill，请先下载完整包：${packageUrl}（版本 ${skillPackage?.version}）。`,
+          "解压后按 pool-supabase-deploy/SKILL.md 执行；包内含 rds-supabase-builder。",
+          "",
+        ]
+      : []),
+    "要求：",
+    packageUrl
+      ? "1. 使用 pool-supabase-deploy 与包内的 rds-supabase-builder 完成部署；"
+      : "1. 使用已安装的 pool-supabase-deploy 与 rds-supabase-builder；如未安装，请向管理员获取 Skill 包；",
+    "2. 使用 deploy-context 返回的 supabase_url / anon_key / service_key；",
+    "3. 创建业务表、开启 RLS 并跑隔离验证；",
+    "4. 部署并调用一次 Edge Function，确认可用。",
+  ].join("\n");
+  const copy = async (label: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      push("success", `${label} 已复制`);
+    } catch {
+      push("error", "复制失败，请手动选择文本");
+    }
+  };
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="Agent 部署入口"
+      subtitle={`${instance.app_name} · ${instance.supabase_instance_id || instance.id}`}
+      width="max-w-2xl"
+    >
+      <div className="space-y-4">
+        <div className="flex items-start gap-2 rounded-lg border border-cyan/20 bg-cyan/[0.04] px-3 py-2.5 text-[11px] leading-5 text-slate-400">
+          <Rocket size={14} className="mt-0.5 shrink-0 text-cyan-300" />
+          <span>
+            把部署工作交给 AI Agent：使用个人 API Token 获取部署上下文，再按 rds-supabase-builder 的脚本建表、配置
+            RLS 和部署 Edge Function。Service Key 只在 Agent 环境通过 Token 获取，浏览器不会展示。
+          </span>
+        </div>
+        <div className="grid gap-2 text-[10px] leading-5 text-slate-500 sm:grid-cols-2">
+          <div className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5">
+            <div className="text-[10px] text-slate-400">实例</div>
+            <div className="mono mt-1 break-all text-slate-300">{instance.id}</div>
+            <div className="mono mt-1 break-all text-slate-600">{instance.supabase_instance_id || "创建中"}</div>
+          </div>
+          <div className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5">
+            <div className="text-[10px] text-slate-400">前置条件</div>
+            <div className="mt-1">
+              Token 需包含 <span className="mono text-slate-300">instances:read</span> 与{" "}
+              <span className="mono text-slate-300">credentials:read</span>；Agent 出口 IP 需在实例白名单中。
+            </div>
+            <div className="mt-1 text-slate-600">
+              Skill 包可由管理员分发；如部署时提供了完整包，也可在下方下载。
+            </div>
+          </div>
+        </div>
+        <CodeBlock
+          label="复制给 Agent 的部署指令"
+          onCopy={(value) => void copy("部署指令", value)}
+          code={prompt}
+        />
+        {skillPackage ? (
+          <div className="rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[10px] text-slate-400">
+                  可选：下载完整 Skill 包 {skillPackage.version}
+                </div>
+                <div className="mt-1 text-[10px] leading-5 text-slate-500">
+                  {skillPackage.includes_builder
+                    ? "包含 pool-supabase-deploy 与 rds-supabase-builder，解压后一起放入 Agent 的 skills 目录。"
+                    : "当前包未包含 rds-supabase-builder，需另行安装 builder。"}
+                </div>
+                <div className="mono mt-1 break-all text-[9px] text-slate-600" title={skillPackage.sha256}>
+                  SHA256 {skillPackage.sha256.slice(0, 24)}…
+                  <a
+                    href={`${packageBase}/${skillPackage.file}.sha256`}
+                    className="ml-2 text-slate-500 underline decoration-slate-700 underline-offset-2 hover:text-slate-300"
+                  >
+                    校验文件
+                  </a>
+                </div>
+              </div>
+              <a
+                href={packageUrl}
+                download
+                className="inline-flex items-center gap-1.5 rounded-md border border-edge bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-slate-300 transition-colors hover:border-cyan/30 hover:text-cyan-200"
+              >
+                <Download size={12} /> 下载完整包
+              </a>
+            </div>
+          </div>
+        ) : null}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[10px] text-slate-500">
+            部署上下文：<span className="mono text-slate-400">GET {contextUrl}</span>
+          </span>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="primary" icon={<Copy size={13} />} onClick={() => void copy("部署指令", prompt)}>
+              复制部署指令
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Copy size={12} />}
+              onClick={() => void copy("部署上下文地址", contextUrl)}
+            >
+              复制接口
+            </Button>
+            <Button size="sm" variant="secondary" icon={<KeyRound size={12} />} onClick={onOpenTokens}>
+              管理 Token
+            </Button>
+          </div>
         </div>
       </div>
     </Modal>

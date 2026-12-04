@@ -1,5 +1,8 @@
 import type {
+  AdminSpace,
+  AllocationMode,
   ApiLog,
+  ApplicationInfo,
   AuditEvent,
   AuthInfo,
   AuthStatus,
@@ -7,6 +10,7 @@ import type {
   DatabaseSizeInfo,
   EndpointsInfo,
   GlobalOverview,
+  IdleReminderConfig,
   Instance,
   InstanceAccess,
   InstanceNetwork,
@@ -23,11 +27,14 @@ import type {
   PortalInstance,
   PortalOverview,
   PreflightResult,
+  QuotaInfo,
   Region,
   RegionPool,
   ResourceInfo,
   Settings,
   SetupJob,
+  SpaceBrief,
+  SpaceExpansionRequest,
   StudioSecret,
   SharedPg,
   TaskRecord,
@@ -88,11 +95,26 @@ export const api = {
     request<{ user: PlatformUser; token: string }>("/auth/password", { method: "POST", body: JSON.stringify(body) }),
 
   listPlatformUsers: () => request<{ users: PlatformUser[] }>("/admin/users"),
-  createPlatformUser: (body: { username: string; password: string; display_name?: string; role: PlatformRole }) =>
-    request<PlatformUser>("/admin/users", { method: "POST", body: JSON.stringify(body) }),
+  createPlatformUser: (body: {
+    username: string;
+    password: string;
+    display_name?: string;
+    role: PlatformRole;
+    allocation_mode?: AllocationMode;
+    instance_quota?: number;
+  }) => request<PlatformUser>("/admin/users", { method: "POST", body: JSON.stringify(body) }),
   updatePlatformUser: (
     userId: string,
-    body: { display_name?: string; password?: string; role?: PlatformRole; enabled?: boolean },
+    body: {
+      display_name?: string;
+      password?: string;
+      role?: PlatformRole;
+      enabled?: boolean;
+      allocation_mode?: AllocationMode;
+      instance_quota?: number;
+      space_max_instances?: number;
+      force_per_app?: boolean;
+    },
   ) =>
     request<PlatformUser>(`/admin/users/${encodeURIComponent(userId)}`, {
       method: "PATCH",
@@ -100,17 +122,46 @@ export const api = {
     }),
 
   portalOverview: () => request<PortalOverview>("/portal/overview"),
+  portalSpace: () =>
+    request<{
+      user: PlatformUser;
+      allocation_mode: AllocationMode;
+      space: SpaceBrief;
+      quota: QuotaInfo;
+      idle_policy?: { idle_days: number };
+      pending_expansion: SpaceExpansionRequest | null;
+      applications: ApplicationInfo[];
+      instances: PortalInstance[];
+      fetched_at: string;
+    }>("/portal/space"),
+  requestSpaceExpansion: (body: { requested_instances: number; message?: string }) =>
+    request<{ id: string; space_id: string; requested_instances: number; status: string }>(
+      "/portal/space/expansion-requests",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  updateApplicationDescription: (id: string, description: string) =>
+    request<ApplicationInfo>(`/portal/applications/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ description }),
+    }),
+  markApplicationActive: (id: string) =>
+    request<{ id: string; marked_active: boolean; marked_at: string }>(
+      `/portal/applications/${encodeURIComponent(id)}/mark-active`,
+      { method: "POST" },
+    ),
   portalApply: (body: {
     region_id: string;
     app_name: string;
+    app_description?: string;
     mode: "single" | "shared";
     network?: { mode: "restricted" | "public"; cidrs?: string[] };
   }) =>
     request<{
       task_id: string;
       instance_id: string;
-      bound_app_id: string;
+      app_id: string;
       app_name: string;
+      app_description: string;
       region_id: string;
       network: { mode: "restricted" | "public"; cidrs: string[]; desired: string[] };
     }>("/portal/instances/apply", { method: "POST", body: JSON.stringify(body) }),
@@ -133,6 +184,36 @@ export const api = {
   portalAccess: (id: string) => request<InstanceAccess>(`/portal/instances/${id}/access`),
   revealStudio: (id: string) =>
     request<StudioSecret>(`/portal/instances/${id}/access/studio-password/reveal`, { method: "POST" }),
+
+  idleReminderConfig: () =>
+    request<{ config: IdleReminderConfig; defaults: IdleReminderConfig }>("/idle-reminders/config"),
+  updateIdleReminderConfig: (config: IdleReminderConfig) =>
+    request<{ config: IdleReminderConfig }>("/idle-reminders/config", {
+      method: "PUT",
+      body: JSON.stringify(config),
+    }),
+  scanIdleReminders: () =>
+    request<{ disabled: boolean; scanned: number; queued: number; config: IdleReminderConfig }>(
+      "/idle-reminders/scan",
+      { method: "POST" },
+    ),
+  adminSpaces: () => request<{ spaces: AdminSpace[] }>("/admin/spaces"),
+  updateAdminSpace: (id: string, body: { name?: string; max_instances?: number; status?: string }) =>
+    request<AdminSpace>(`/admin/spaces/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  expansionRequests: (status = "pending") =>
+    request<{ requests: SpaceExpansionRequest[] }>(
+      `/admin/space-expansion-requests?status=${encodeURIComponent(status)}`,
+    ),
+  approveExpansion: (id: string, body: { granted_instances?: number; max_instances?: number; note?: string } = {}) =>
+    request<{ request_id: string; space_id: string; max_instances: number; status: string }>(
+      `/admin/space-expansion-requests/${encodeURIComponent(id)}/approve`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+  rejectExpansion: (id: string, note = "") =>
+    request<{ request_id: string; status: string }>(
+      `/admin/space-expansion-requests/${encodeURIComponent(id)}/reject`,
+      { method: "POST", body: JSON.stringify({ note }) },
+    ),
 
   health: () => request<Record<string, unknown>>("/health"),
   meta: () => request<MetaInfo>("/meta"),

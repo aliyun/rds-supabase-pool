@@ -65,14 +65,18 @@ RDS Supabase 控制面实例
 - `pool_instances`
 - `tasks`
 - `platform_users` / `platform_tokens`
+- `applications` / `application_profiles`
+- `spaces` / `space_expansion_requests`
 - `audit_events` / `api_call_logs`
 - `platform_config`
 
-`supabase_db` 只保存调度基础设施：
+`supabase_db` 保存调度与告警基础设施：
 
 - `pg_cron` / `pg_net` 扩展
 - `pool_control_config`：当前控制库指针
 - `setup_jobs`：元数据库自动创建任务
+- `function_heartbeat` / `monitor_state` / `monitor_config`
+- `alert_outbox` / `idle_reminder_outbox`：由 `pool-notifier` 投递
 
 不把业务表放进 `supabase_db`，避免和平台内部对象、升级和权限混在一起。
 
@@ -182,6 +186,24 @@ Supabase 实例网络白名单由任务状态机维护：
 - 管理端接口要求 JWT 管理员，PAT 不能访问
 - 使用者只能申请/归还，不能删除实例
 - 所有真实云写操作由管理员或任务 worker 执行
+- `deploy-context` 只接受 PAT，不接受浏览器 Cookie；返回的 service key 只用于 Agent 本地部署，调用会写审计
+- `skills/pool-supabase-deploy` 只负责取上下文和编排，SQL/Function 能力复用 `rds-supabase-builder`
+
+## 7.1 应用元数据与分配模式
+
+- 应用主表 `applications` 保存名称、描述、owner、space、最近门户活动时间；`pool_instances.bound_app_id` 关联实例，`detail.bound_app_name` 仅作一个版本的兼容回填。
+- `application_profiles` 是 `application_id + field_key` 的 EAV 表，v0.1.5 只建表和查询索引，不开放任意字段编辑。
+- `per_app`：默认不限制配额，可选 `platform_users.instance_quota`；按未删除实例计数。
+- `per_space`：逻辑额度来自 `spaces.max_instances`，不预分配实例；空间内新建应用直接消耗额度，同一应用归还后再申请会复用保留实例。额度不足时用户提交 `space_expansion_requests`，管理员批准后增加额度。
+- `per_space -> per_app` 不做自动迁移，需人工 runbook：归还并清理空间实例、归档空间，再由维护人员切换模式。
+
+## 7.2 疑似闲置提醒
+
+- worker 在空闲 tick 中最多每 30 分钟扫描一次；管理员也可手动触发。
+- 仅扫描 `InUse` 实例关联的应用，以 `last_instance_activity_at`（预留）或 `last_portal_activity_at` 作为最近活动时间。
+- 命中阈值且不在重复周期内时，用条件更新抢占提醒时间，再写入 `supabase_db.idle_reminder_outbox`，避免多副本重复提醒。
+- `pool-notifier` 同时消费 `alert_outbox` 和 `idle_reminder_outbox`；只提醒，不自动停止或回收。
+- 门户活动包括申请、查看连接/访问信息、修改白名单、查看密钥、部署上下文和“标记为使用中”。
 
 ## 8. 控制面配置
 

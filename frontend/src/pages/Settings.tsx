@@ -24,8 +24,17 @@ import {
 import { api } from "../lib/api";
 import { cx, formatDateTime, relativeTime } from "../lib/format";
 import { useAppData } from "../lib/store";
-import type { CheckResult, MetadataStatus, PgInstance, PreflightResult, SetupJob, VSwitch, Vpc } from "../lib/types";
-import { Badge, Button, Card, Field, Input, Progress, Select, StatusBadge, Tabs, useToast } from "../components/ui";
+import type {
+  CheckResult,
+  IdleReminderConfig,
+  MetadataStatus,
+  PgInstance,
+  PreflightResult,
+  SetupJob,
+  VSwitch,
+  Vpc,
+} from "../lib/types";
+import { Badge, Button, Card, Field, Input, Progress, Select, StatusBadge, Tabs, Toggle, useToast } from "../components/ui";
 
 type MetadataTab = "existing" | "manual" | "create";
 
@@ -67,6 +76,9 @@ export function SettingsPage() {
   const [preflight, setPreflight] = useState<PreflightResult | null>(null);
   const [preflightLoading, setPreflightLoading] = useState(false);
   const [selfhealLoading, setSelfhealLoading] = useState(false);
+  const [idleConfig, setIdleConfig] = useState<IdleReminderConfig | null>(null);
+  const [idleSaving, setIdleSaving] = useState(false);
+  const [idleScanning, setIdleScanning] = useState(false);
 
   const metadata: MetadataStatus | undefined = overview?.database;
 
@@ -339,6 +351,48 @@ export function SettingsPage() {
     }
   };
 
+  useEffect(() => {
+    (async () => {
+      try {
+        const data = await api.idleReminderConfig();
+        setIdleConfig(data.config);
+      } catch {
+        // keep the card hidden until the admin endpoint is reachable
+      }
+    })();
+  }, []);
+
+  const saveIdleConfig = async () => {
+    if (!idleConfig) return;
+    setIdleSaving(true);
+    try {
+      const data = await api.updateIdleReminderConfig(idleConfig);
+      setIdleConfig(data.config);
+      push("success", "闲置提醒配置已保存");
+    } catch (error) {
+      push("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setIdleSaving(false);
+    }
+  };
+
+  const scanIdle = async () => {
+    setIdleScanning(true);
+    try {
+      const result = await api.scanIdleReminders();
+      push(
+        "success",
+        result.disabled
+          ? "提醒已停用，本次未生成消息"
+          : `扫描完成：检查 ${result.scanned} 个应用，生成 ${result.queued} 条提醒`,
+      );
+    } catch (error) {
+      push("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setIdleScanning(false);
+    }
+  };
+
   const effectiveMode = overview?.cloud_mode ?? "mock";
 
   return (
@@ -419,6 +473,77 @@ export function SettingsPage() {
           </div>
         </Card>
       </div>
+
+      {idleConfig ? (
+        <Card className="p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SectionTitle
+              icon={<Settings2 size={15} />}
+              title="疑似闲置提醒"
+              subtitle="仅提醒使用中实例，不会自动回收或停止"
+            />
+            <div className="flex items-center gap-2">
+              <Toggle
+                checked={idleConfig.enabled}
+                onChange={(value) => setIdleConfig({ ...idleConfig, enabled: value })}
+                label={idleConfig.enabled ? "已启用" : "已停用"}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<RefreshCw size={12} className={idleScanning ? "animate-spin" : ""} />}
+                loading={idleScanning}
+                onClick={() => void scanIdle()}
+              >
+                立即扫描
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Save size={12} />}
+                loading={idleSaving}
+                onClick={() => void saveIdleConfig()}
+              >
+                保存
+              </Button>
+            </div>
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <Field label="闲置阈值（天）" hint="超过该天数没有门户操作视为疑似闲置">
+              <Input
+                type="number"
+                min={1}
+                max={180}
+                value={idleConfig.idle_days}
+                onChange={(event) =>
+                  setIdleConfig({
+                    ...idleConfig,
+                    idle_days: Math.max(1, Math.min(180, Number(event.target.value) || 1)),
+                  })
+                }
+              />
+            </Field>
+            <Field label="重复提醒周期（天）" hint="同一应用在周期内只提醒一次">
+              <Input
+                type="number"
+                min={1}
+                max={90}
+                value={idleConfig.repeat_days}
+                onChange={(event) =>
+                  setIdleConfig({
+                    ...idleConfig,
+                    repeat_days: Math.max(1, Math.min(90, Number(event.target.value) || 1)),
+                  })
+                }
+              />
+            </Field>
+          </div>
+          <div className="mt-3 rounded-lg border border-edge bg-white/[0.02] px-3 py-2.5 text-[10px] leading-5 text-slate-500">
+            提醒通过钉钉发送，需在部署时配置 <span className="mono text-slate-400">DINGTALK_WEBHOOK</span>；
+            当前依据门户操作时间判断，真实请求采集将在后续版本接入。使用者可在门户点击「标记为使用中」重置计时。
+          </div>
+        </Card>
+      ) : null}
 
       <Card className="p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">

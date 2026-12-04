@@ -16,6 +16,8 @@ coverage/
 *.key
 *.p12
 credentials*.json
+.deploy.env
+*.deploy.env
 
 # 前端
 node_modules/
@@ -24,6 +26,7 @@ frontend/dist/
 frontend/.vite/
 frontend/vite.config.js
 frontend/vite.config.d.ts
+frontend/public/skills/
 *.tsbuildinfo
 
 # 系统与编辑器

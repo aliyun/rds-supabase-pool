@@ -174,7 +174,7 @@ export AUTO_WHITELIST=false
 
 ```bash
 export DEPLOY_UI="release"
-export POOL_UI_RELEASE_TAG="v0.1.4"
+export POOL_UI_RELEASE_TAG="v0.1.5"
 
 export INSTANCE_NAME="ra-supabase-xxxxxxxx"
 export POOL_ADMIN_PASSWORD="<8~32 位，至少含大写/小写/数字/特殊字符中的三类>"
@@ -194,7 +194,7 @@ export DINGTALK_SECRET="SEC..."   # 仅钉钉机器人使用“加签”时需�
 
 ### UI 部署模式
 
-客户部署默认使用 Release 产物，无需安装 Node/npm；前提是对应 GitHub Release 已上传 `pool-ui-v0.1.4.ts` 和 `.sha256`。脚本会下载并校验 SHA256，校验失败会中止。
+客户部署默认使用 Release 产物，无需安装 Node/npm；前提是对应 GitHub Release 已上传 `pool-ui-v0.1.5.ts` 和 `.sha256`。脚本会下载并校验 SHA256，校验失败会中止。
 
 源码开发或发版时使用 `DEPLOY_UI=source`（脚本默认值，需要 Node 20.19+）：
 
@@ -208,13 +208,23 @@ DEPLOY_UI=source ./edge/bootstrap.sh
 DEPLOY_UI=0 ./edge/bootstrap.sh
 ```
 
-构建 Release 产物：
+构建 Release 产物；如需门户显示“下载完整包”，增加 `RDS_SUPABASE_BUILDER_ZIP`：
 
 ```bash
-./scripts/build-ui-release.sh v0.1.4
+RDS_SUPABASE_BUILDER_ZIP=/path/to/rds-supabase-builder-v1.1.3.zip \
+  ./scripts/build-ui-release.sh v0.1.5
 ```
 
-生成 `edge/.build/release/pool-ui-v0.1.4.ts` 和 `.sha256`，上传到对应 GitHub Release 即可。可用 `POOL_UI_RELEASE_REPO`、`POOL_UI_RELEASE_URL` 覆盖默认下载地址。
+生成 `edge/.build/release/pool-ui-v0.1.5.ts` 和 `.sha256`，上传到对应 GitHub Release 即可。可用 `POOL_UI_RELEASE_REPO`、`POOL_UI_RELEASE_URL` 覆盖默认下载地址。提供 builder 时会把完整 Skill 包放到 `frontend/public/skills/`，随 `pool-ui` 同源提供；不提供时 UI 仍可正常构建，只是门户不显示下载入口。
+
+Agent 部署 Skill 单独打包：
+
+```bash
+RDS_SUPABASE_BUILDER_ZIP=/path/to/rds-supabase-builder-v1.1.3.zip \
+  ./scripts/build-skill-release.sh v0.1.5
+```
+
+生成 `edge/.build/release/pool-supabase-deploy-v0.1.5.zip` 和 `.sha256`，zip 内同时包含 `pool-supabase-deploy` 与 `rds-supabase-builder`，不含密钥或实例地址。源码部署使用 `DEPLOY_UI=source` 时，如需门户显示“下载完整包”，同样要设置 `RDS_SUPABASE_BUILDER_ZIP`；未设置时该入口自动隐藏。
 
 脚本会调用 RdsAi/RDS API 自动解析：
 
@@ -320,13 +330,22 @@ https://<domain>/functions/v1/pool-api
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 ./edge/upgrade.sh
 ```
 
 `upgrade.sh` 会自动读取部署坐标，更新 `pool-api`、`pool-ui`、`pool-notifier`，重挂 worker/watchdog，并执行健康检查。`deploy.sh` 只作为内部部署实现，客户不需要直接调用。
 
-如果只想沿用 `.bootstrap.env` 中保存的 UI 配置，也可以直接执行 `./edge/upgrade.sh`。也可以直接把 `.bootstrap.env` 中的 `POOL_UI_RELEASE_TAG` 改成 `v0.1.4`。
+如果只想沿用 `.bootstrap.env` 中保存的 UI 配置，也可以直接执行 `./edge/upgrade.sh`。也可以直接把 `.bootstrap.env` 中的 `POOL_UI_RELEASE_TAG` 改成 `v0.1.5`。
+
+v0.1.5 升级说明：
+
+- 首次请求会自动迁移：新增 `spaces`、`applications`、`application_profiles`、`space_expansion_requests`，并为 `platform_users`、`pool_instances`、`applications` 补列。
+- 存量实例会按 `owner + lower(app_name)` 回填 `applications` 并写回 `bound_app_id`；提升前建议先备份控制库。
+- `upgrade.sh` 会重新部署 `pool-notifier` 并重挂 watchdog，使 `idle_reminder_outbox` 与 `alert_outbox` 都能触发投递。
+- 闲置提醒默认开启（14 天阈值、7 天重复）；未配置 `DINGTALK_WEBHOOK` 时只入队不发送。
+- `per_space -> per_app` 不自动回退：先归还空间内实例、由管理员删除不再保留的资源、归档空间，再在控制库把 `platform_users.allocation_mode` 改回 `per_app`，并清理 `applications.space_id` / `pool_instances.space_id`。
+- Agent 部署 Skill 位于 `skills/pool-supabase-deploy`，按需分发给使用者；它依赖 `rds-supabase-builder`。
 
 ### 9.2 没有 .bootstrap.env
 
@@ -334,7 +353,7 @@ POOL_UI_RELEASE_TAG="v0.1.4" \
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 INSTANCE_NAME="ra-xxxxxxxx" \
 REGION="cn-shanghai" \
 ALIBABA_CLOUD_ACCESS_KEY_ID="<AK>" \
@@ -349,7 +368,7 @@ WORKER_TOKEN="<原 worker token>" \
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 SUPABASE_URL="https://<domain>" \
 SUPABASE_SERVICE_KEY="<service-key>" \
 WORKER_TOKEN="<原 worker token>" \
@@ -364,7 +383,7 @@ WORKER_TOKEN="<原 worker token>" \
 
 ```bash
 DEPLOY_UI="release" \
-POOL_UI_RELEASE_TAG="v0.1.4" \
+POOL_UI_RELEASE_TAG="v0.1.5" \
 INSTANCE_NAME="ra-xxxxxxxx" \
 REGION="cn-shanghai" \
 ALIBABA_CLOUD_ACCESS_KEY_ID="<AK>" \
